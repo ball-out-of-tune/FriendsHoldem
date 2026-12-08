@@ -1,0 +1,23 @@
+*.iml
+.DS_Store
+.build/
+.gradle/
+.idea/
+local.properties
+/build/
+**/build/
+.externalNativeBuild/
+.cxx/
+*.jks
+*.keystore
+keystore.properties
+.signing/
+captures/
+
+# Generated release artifacts are published as GitHub Release assets.
+dist/
+
+# Locally installed Android/Claude development skills are not app source.
+.claude/
+skills/
+data/skills/

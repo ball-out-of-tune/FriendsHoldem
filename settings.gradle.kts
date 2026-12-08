@@ -1,0 +1,28 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "LanHoldem"
+include(
+    ":app",
+    ":core:model",
+    ":core:rules",
+    ":core:protocol",
+    ":core:history",
+    ":data",
+    ":network",
+    ":transport-jvm",
+    ":server",
+)
