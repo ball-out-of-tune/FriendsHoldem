@@ -35,6 +35,7 @@ class FrameCodecTest {
 
         assertEquals(
             Hello(
+                protocolMajor = 2,
                 protocolMinor = 0,
                 appVersion = "1",
                 nickname = "Ada",
@@ -126,8 +127,9 @@ class FrameCodecTest {
         assertEquals(welcome, codec.decode(codec.encode(welcome)))
     }
 
-    @Test fun `protocol 2_6 snapshot round trips betting options and hand scheduling`() {
-        assertEquals(6, Protocol.MINOR)
+    @Test fun `protocol 3_2 snapshot round trips auth tournament and hand scheduling`() {
+        assertEquals(3, Protocol.MAJOR)
+        assertEquals(2, Protocol.MINOR)
         val options = BettingOptionsPayload(
             currentBet = 20,
             callAmount = 5,
@@ -163,6 +165,33 @@ class FrameCodecTest {
                 ),
             ),
             legalActions = listOf("CALL", "RAISE"),
+            roomConfig = RoomConfig(
+                RoomGameMode.KNOCKOUT, 10_000, 50, 100, 5, 2,
+                TournamentConfig(
+                    "SMALL_TOURNAMENT_4_TO_5", 900_000,
+                    listOf(TournamentBlindLevel(50, 100), TournamentBlindLevel(100, 200)),
+                    2_700_000, 10_000,
+                ),
+            ),
+            refillRequests = listOf(RefillRequestView("refill-1", "player-1", 2_000, requestedAtEpochMillis = 4_500)),
+            systemNotices = listOf(SystemNotice("notice-1", "refill_approved_1", "player-1", 2_000, 4)),
+            tournament = TournamentSnapshot(
+                presetId = "SMALL_TOURNAMENT_4_TO_5",
+                status = TournamentStatus.RUNNING,
+                rosterLocked = true,
+                entrantCount = 4,
+                activeElapsedMillis = 1_000,
+                clockAsOfEpochMillis = 2_000,
+                timerRunning = true,
+                currentLevelIndex = 0,
+                currentSmallBlind = 50,
+                currentBigBlind = 100,
+                nextLevelAtActiveMillis = 900_000,
+                rebuyEndsAtActiveMillis = 2_700_000,
+                rebuysOpen = true,
+                rebuyAmount = 10_000,
+                standings = listOf(TournamentStanding("player-1", 1, 100, placementSharePercent = 70)),
+            ),
             bettingOptions = options,
             nextHandAtEpochMillis = 10_000,
             autoNextHand = false,
@@ -178,7 +207,11 @@ class FrameCodecTest {
             ResolveInviteRequest("resolve-1", "123456"),
             ResolveInviteResponse("resolve-1", "0123456789abcdef0123456789abcdef", "admit-2", 10_000),
             DirectoryError("bad-1", "ROOM_NOT_FOUND"),
-            Hello(appVersion = "1", nickname = "Host", installationId = "device", hostCredential = "host-secret"),
+            Hello(
+                appVersion = "1", nickname = "Host", installationId = "device",
+                hostCredential = "host-secret", username = "host", password = "1",
+                authIntent = AuthIntent.REGISTER,
+            ),
         )
         messages.forEach { assertEquals(it, codec.decode(codec.encode(it))) }
     }

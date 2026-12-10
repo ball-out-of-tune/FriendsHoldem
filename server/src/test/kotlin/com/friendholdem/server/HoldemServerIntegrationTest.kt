@@ -1,5 +1,6 @@
 package com.friendholdem.server
 
+import com.friendholdem.protocol.AuthIntent
 import com.friendholdem.protocol.ClientCommand
 import com.friendholdem.protocol.CreateRoomRequest
 import com.friendholdem.protocol.CreateRoomResponse
@@ -15,11 +16,14 @@ import com.friendholdem.protocol.PlayerParticipationStatus
 import com.friendholdem.protocol.ProtocolError
 import com.friendholdem.protocol.ResolveInviteRequest
 import com.friendholdem.protocol.ResolveInviteResponse
+import com.friendholdem.protocol.RoomConfig
+import com.friendholdem.protocol.RoomGameMode
 import com.friendholdem.protocol.RoomRunState
 import com.friendholdem.protocol.StateSnapshot
 import com.friendholdem.protocol.TableEventKind
 import com.friendholdem.protocol.Welcome
 import com.friendholdem.protocol.WireMessage
+import com.friendholdem.tournament.SmallTournamentPreset
 import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
@@ -218,7 +222,8 @@ class HoldemServerIntegrationTest {
                 host.send(Hello(
                     appVersion = "test", roomId = created.roomId, nickname = "Host",
                     installationId = "host", admissionToken = created.admissionToken,
-                    hostCredential = created.hostCredential,
+                    hostCredential = created.hostCredential, username = "host-user", password = "Password123",
+                    authIntent = AuthIntent.REGISTER,
                 ))
                 val hostWelcome = host.receive<Welcome>()
                 assertEquals(hostWelcome.playerId, hostWelcome.hostPlayerId)
@@ -231,6 +236,7 @@ class HoldemServerIntegrationTest {
                     guest.send(Hello(
                         appVersion = "test", roomId = resolved.roomId, nickname = "Guest",
                         installationId = "guest", admissionToken = resolved.admissionToken,
+                        username = "guest-user", password = "Password123", authIntent = AuthIntent.REGISTER,
                     ))
                     val guestWelcome = guest.receive<Welcome>()
                     assertEquals(hostWelcome.playerId, guestWelcome.hostPlayerId)
@@ -250,7 +256,8 @@ class HoldemServerIntegrationTest {
                     second.send(Hello(
                         appVersion = "test", roomId = other.roomId, nickname = "OtherHost",
                         installationId = "other", admissionToken = other.admissionToken,
-                        hostCredential = other.hostCredential,
+                        hostCredential = other.hostCredential, username = "other-user", password = "Password123",
+                        authIntent = AuthIntent.REGISTER,
                     ))
                     second.receive<Welcome>()
                     val otherLobby = second.receive<StateSnapshot>()
@@ -678,6 +685,170 @@ class HoldemServerIntegrationTest {
         kind = kind,
     )
 
+    @Test
+    fun `small tournament locks roster and starts with preset blinds`() {
+        val dataDirectory = Files.createTempDirectory("lanholdem-small-tournament-test")
+        HoldemServer(
+            host = "127.0.0.1", requestedPort = 0, dataDirectory = dataDirectory,
+            nodeId = "tournament-node", requestedWsPort = 0, rawTcpEnabled = false,
+        ).use { server ->
+            val endpoint = URI.create("ws://127.0.0.1:${server.webSocketPort}/ws")
+            WebSocketWireClient(endpoint).use { host ->
+                host.send(CreateRoomRequest("tournament-create", SmallTournamentPreset.roomConfig()))
+                val created = host.receive<CreateRoomResponse>()
+                assertEquals(SmallTournamentPreset.roomConfig(), created.config)
+                host.send(Hello(
+                    appVersion = "test", roomId = created.roomId, nickname = "TournamentHost",
+                    installationId = "tournament-host", admissionToken = created.admissionToken,
+                    hostCredential = created.hostCredential, username = "tournament-host", password = "Password123",
+                    authIntent = AuthIntent.REGISTER,
+                ))
+                val welcome = host.receive<Welcome>()
+                var snapshot = host.receive<StateSnapshot>()
+                host.send(ClientCommand(
+                    "add-tournament-bot", snapshot.stateRevision, welcome.sessionId, CommandKind.ADD_TEST_BOT,
+                ))
+                assertTrue(host.receive<CommandResult>().accepted)
+                snapshot = host.receive()
+                host.send(ClientCommand(
+                    "start-tournament", snapshot.stateRevision, welcome.sessionId, CommandKind.START_GAME,
+                ))
+                assertTrue(host.receive<CommandResult>().accepted)
+                val started = host.receive<StateSnapshot>()
+                val tournament = assertNotNull(started.tournament)
+                assertTrue(tournament.rosterLocked)
+                assertEquals(2, tournament.entrantCount)
+                assertEquals(50, tournament.currentSmallBlind)
+                assertEquals(100, tournament.currentBigBlind)
+
+                WebSocketWireClient(endpoint).use { late ->
+                    late.send(ResolveInviteRequest("late-resolve", created.inviteCode))
+                    val resolved = late.receive<ResolveInviteResponse>()
+                    late.send(Hello(
+                        appVersion = "test", roomId = resolved.roomId, nickname = "LatePlayer",
+                        installationId = "late-device", admissionToken = resolved.admissionToken,
+                        username = "late-player", password = "Password123", authIntent = AuthIntent.REGISTER,
+                    ))
+                    assertEquals("TOURNAMENT_ROSTER_LOCKED", late.receive<ProtocolError>().code)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `dynamic room and host ownership survive server restart`() {
+        val dataDirectory = Files.createTempDirectory("lanholdem-dynamic-restart-test")
+        var inviteCode = ""
+        var roomId = ""
+        var playerId = ""
+        HoldemServer(
+            host = "127.0.0.1", requestedPort = 0, dataDirectory = dataDirectory,
+            nodeId = "restart-node", requestedWsPort = 0, rawTcpEnabled = false,
+        ).use { server ->
+            val endpoint = URI.create("ws://127.0.0.1:${server.webSocketPort}/ws")
+            WebSocketWireClient(endpoint).use { client ->
+                client.send(CreateRoomRequest("restart-create", RoomConfig(RoomGameMode.KNOCKOUT, 2_000, 10, 20)))
+                val created = client.receive<CreateRoomResponse>()
+                inviteCode = created.inviteCode
+                roomId = created.roomId
+                client.send(Hello(
+                    appVersion = "test", roomId = roomId, nickname = "RestartHost",
+                    installationId = "restart-device", admissionToken = created.admissionToken,
+                    hostCredential = created.hostCredential, username = "restart-host", password = "Password123",
+                    authIntent = AuthIntent.REGISTER,
+                ))
+                val welcome = client.receive<Welcome>()
+                playerId = welcome.playerId
+                assertEquals(playerId, welcome.hostPlayerId)
+                val snapshot = client.receive<StateSnapshot>()
+                assertEquals(2_000, snapshot.roomConfig.initialStack)
+            }
+        }
+
+        HoldemServer(
+            host = "127.0.0.1", requestedPort = 0, dataDirectory = dataDirectory,
+            nodeId = "restart-node", requestedWsPort = 0, rawTcpEnabled = false,
+        ).use { restarted ->
+            val endpoint = URI.create("ws://127.0.0.1:${restarted.webSocketPort}/ws")
+            WebSocketWireClient(endpoint).use { client ->
+                client.send(ResolveInviteRequest("restart-resolve", inviteCode))
+                val resolved = client.receive<ResolveInviteResponse>()
+                assertEquals(roomId, resolved.roomId)
+                client.send(Hello(
+                    appVersion = "test", roomId = roomId, nickname = "RestartHost",
+                    installationId = "restart-device-2", admissionToken = resolved.admissionToken,
+                    username = "restart-host", password = "Password123", authIntent = AuthIntent.PASSWORD_LOGIN,
+                ))
+                val welcome = client.receive<Welcome>()
+                assertEquals(playerId, welcome.playerId)
+                assertEquals(playerId, welcome.hostPlayerId)
+                val snapshot = client.receive<StateSnapshot>()
+                assertEquals(RoomRunState.PAUSED, snapshot.roomRunState)
+                assertEquals(RoomGameMode.KNOCKOUT, snapshot.roomConfig.gameMode)
+            }
+        }
+    }
+
+    @Test
+    fun `account login and rotating token restore the same room player`() {
+        val dataDirectory = Files.createTempDirectory("lanholdem-account-resume-test")
+        HoldemServer("127.0.0.1", 0, dataDirectory, "account-room").use { server ->
+            val firstWelcome = RawTestClient(
+                server.port, "AccountUser", "device-one", username = "account-user", password = "Password123",
+            ).use { first ->
+                val welcome = first.welcome
+                val lobby = first.receive<StateSnapshot>()
+                assertEquals(welcome.playerId, lobby.players.single().playerId)
+                assertTrue(welcome.accountId != null)
+                assertTrue(welcome.authToken != null)
+                welcome
+            }
+
+            rawExchange(
+                server.port,
+                Hello(
+                    appVersion = "test", roomId = "account-room", nickname = "Duplicate",
+                    installationId = "duplicate-device", username = "account-user", password = "Another1",
+                    authIntent = AuthIntent.REGISTER,
+                ),
+            ) { assertEquals("ACCOUNT_EXISTS", assertIs<ProtocolError>(it).code) }
+            rawExchange(
+                server.port,
+                Hello(
+                    appVersion = "test", roomId = "account-room", nickname = "Missing",
+                    installationId = "missing-device", username = "missing-account", password = "1",
+                    authIntent = AuthIntent.PASSWORD_LOGIN,
+                ),
+            ) { assertEquals("INVALID_CREDENTIALS", assertIs<ProtocolError>(it).code) }
+
+            RawTestClient(
+                server.port, "AccountUser", "device-two", username = "account-user", password = "Password123",
+                authIntent = AuthIntent.PASSWORD_LOGIN,
+            ).use { second ->
+                assertEquals(firstWelcome.playerId, second.welcome.playerId)
+                assertEquals(firstWelcome.accountId, second.welcome.accountId)
+                second.receive<StateSnapshot>()
+            }
+
+            RawTestClient(
+                server.port, "AccountUser", "device-three", username = "account-user", password = null,
+                authToken = firstWelcome.authToken,
+            ).use { resumed ->
+                assertEquals(firstWelcome.playerId, resumed.welcome.playerId)
+                resumed.receive<StateSnapshot>()
+            }
+
+            rawExchange(
+                server.port,
+                Hello(
+                    appVersion = "test", roomId = "account-room", nickname = "AccountUser",
+                    installationId = "attacker", username = "account-user", password = "Wrong1234",
+                    authIntent = AuthIntent.PASSWORD_LOGIN,
+                ),
+            ) { assertEquals("INVALID_CREDENTIALS", assertIs<ProtocolError>(it).code) }
+        }
+    }
+
     private fun rawExchange(port: Int, hello: Hello, assertion: (WireMessage) -> Unit) {
         Socket("127.0.0.1", port).use { socket ->
             socket.soTimeout = 3_000
@@ -693,13 +864,21 @@ class HoldemServerIntegrationTest {
         installationId: String,
         roomId: String? = null,
         admissionToken: String? = null,
+        username: String = "u_${installationId.take(20)}",
+        password: String? = "Password123",
+        authToken: String? = null,
+        authIntent: AuthIntent = if (authToken != null) AuthIntent.TOKEN_LOGIN else AuthIntent.REGISTER,
     ) : AutoCloseable {
         private val socket = Socket("127.0.0.1", port).apply { soTimeout = 3_000 }
         private val codec = FrameCodec()
         val welcome: Welcome
 
         init {
-            send(Hello(appVersion = "test", roomId = roomId, nickname = nickname, installationId = installationId, admissionToken = admissionToken))
+            send(Hello(
+                appVersion = "test", roomId = roomId, nickname = nickname, installationId = installationId,
+                admissionToken = admissionToken, username = username, password = password, authToken = authToken,
+                authIntent = authIntent,
+            ))
             welcome = receive()
         }
 
@@ -722,7 +901,11 @@ class HoldemServerIntegrationTest {
         val welcome: Welcome
 
         init {
-            send(Hello(appVersion = "test", roomId = roomId, nickname = nickname, installationId = installationId))
+            send(Hello(
+                appVersion = "test", roomId = roomId, nickname = nickname, installationId = installationId,
+                username = "u_${installationId.take(20)}", password = "Password123",
+                authIntent = AuthIntent.REGISTER,
+            ))
             welcome = receive()
         }
 

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
@@ -78,12 +79,20 @@ import androidx.compose.ui.unit.sp
 import com.friendholdem.lan.R
 import com.friendholdem.lan.audio.TableSoundPlayer
 import com.friendholdem.lan.countdownSeconds
+import com.friendholdem.lan.formatTournamentDuration
+import com.friendholdem.lan.tournamentElapsedMillis
 import com.friendholdem.lan.network.RoomRuntime
 import com.friendholdem.lan.validRaiseAmount
 import com.friendholdem.protocol.BettingOptionsPayload
 import com.friendholdem.protocol.CardVisibility
 import com.friendholdem.protocol.PublicPlayer
+import com.friendholdem.protocol.RefillRequestState
+import com.friendholdem.protocol.RefillRequestView
+import com.friendholdem.protocol.RoomConfig
 import com.friendholdem.protocol.RoomRunState
+import com.friendholdem.protocol.SystemNotice
+import com.friendholdem.protocol.TournamentSnapshot
+import com.friendholdem.protocol.TournamentStatus
 import com.lanholdem.core.model.Card
 import com.lanholdem.core.model.Rank
 import com.lanholdem.core.model.Suit
@@ -108,6 +117,10 @@ fun PokerTableScreen(
 ) {
     var chatOpen by rememberSaveable { mutableStateOf(false) }
     var confirmShowCards by rememberSaveable { mutableStateOf(false) }
+    var confirmAction by remember { mutableStateOf<String?>(null) }
+    var standingsOpen by rememberSaveable { mutableStateOf(false) }
+    var observedTournamentLevel by remember { mutableStateOf<Int?>(null) }
+    var observedTournamentComplete by remember { mutableStateOf(false) }
     var soundEnabled by rememberSaveable { mutableStateOf(true) }
     val context = LocalContext.current
     val soundPlayer = remember(context) { TableSoundPlayer(context) }
@@ -126,6 +139,8 @@ fun PokerTableScreen(
     }
     val displayedActions = authoritativeActions + playback.actions
     val selfAction = displayedActions[roomState.localPlayerId]
+    val actionFeedback = roomState.commandFeedback?.takeIf { it.operation == RoomRuntime.OP_PLAYER_ACTION }
+    val actionPending = actionFeedback?.phase == RoomRuntime.CommandPhase.PENDING
     val deadline = snapshot?.actionDeadlineEpochMillis
     val secondsRemaining by produceState(countdownSeconds(deadline, System.currentTimeMillis()), deadline) {
         while (deadline != null) {
@@ -152,6 +167,38 @@ fun PokerTableScreen(
         }
     }
     val displayedNextHandSeconds = nextHandSeconds ?: settlementFallbackSeconds
+    val tournament = snapshot?.tournament
+    val tournamentElapsed by produceState(tournament?.activeElapsedMillis ?: 0L, tournament) {
+        while (tournament != null) {
+            value = tournamentElapsedMillis(
+                tournament.activeElapsedMillis,
+                tournament.clockAsOfEpochMillis,
+                tournament.timerRunning,
+                System.currentTimeMillis(),
+            )
+            delay(1_000)
+        }
+    }
+    LaunchedEffect(snapshot?.handId, snapshot?.stateRevision, snapshot?.actingPlayerId, roomState.connected) {
+        confirmAction = null
+    }
+    LaunchedEffect(tournament?.presetId, tournament?.currentLevelIndex, tournament?.status) {
+        if (tournament == null) {
+            observedTournamentLevel = null
+            observedTournamentComplete = false
+        } else {
+            val previousLevel = observedTournamentLevel
+            val nowComplete = tournament.status == TournamentStatus.COMPLETED
+            if (soundEnabled && previousLevel != null && tournament.currentLevelIndex > previousLevel) {
+                soundPlayer.playAction()
+            }
+            if (soundEnabled && !observedTournamentComplete && previousLevel != null && nowComplete) {
+                soundPlayer.playWin()
+            }
+            observedTournamentLevel = tournament.currentLevelIndex
+            observedTournamentComplete = nowComplete
+        }
+    }
     LaunchedEffect(playback.checkCueSequence) {
         if (playback.checkCueSequence != null && soundEnabled) soundPlayer.playCheck()
     }
@@ -200,6 +247,14 @@ fun PokerTableScreen(
             ) {
                 if (roomState.roomRunState == RoomRunState.PAUSE_PENDING) RoomRuntime.cancelPause() else RoomRuntime.pauseAfterHand()
             }
+            tournament?.let {
+                TournamentHud(
+                    tournament = it,
+                    elapsedMillis = tournamentElapsed,
+                    paused = roomState.roomRunState == RoomRunState.PAUSED,
+                    onStandings = { standingsOpen = true },
+                )
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 TableScene(roomState, secondsRemaining, playback, displayedActions)
             }
@@ -224,8 +279,21 @@ fun PokerTableScreen(
                     settlement = playback.settlement,
                     players = snapshot.players,
                     nextHandSeconds = displayedNextHandSeconds,
-                    canStartNextHand = roomState.isHost && displayedNextHandSeconds == 0,
+                    canStartNextHand = roomState.isHost && snapshot.tournament?.status != TournamentStatus.COMPLETED &&
+                        displayedNextHandSeconds == 0 &&
+                        snapshot.players.count {
+                            it.chips > 0 && it.participationStatus == com.friendholdem.protocol.PlayerParticipationStatus.PLAYING
+                        } >= 2,
                     canSave = roomState.isHost,
+                    localPlayerId = roomState.localPlayerId,
+                    roomConfig = snapshot.roomConfig,
+                    tournament = snapshot.tournament,
+                    refillRequests = snapshot.refillRequests,
+                    systemNotices = snapshot.systemNotices,
+                    isHost = roomState.isHost,
+                    commandPending = roomState.commandFeedback?.phase == RoomRuntime.CommandPhase.PENDING,
+                    onRequestRefill = RoomRuntime::requestRefill,
+                    onDecideRefill = RoomRuntime::decideRefill,
                     onSave = RoomRuntime::saveAndPause,
                     onNextHand = RoomRuntime::startGame,
                 )
@@ -239,8 +307,20 @@ fun PokerTableScreen(
                     bettingOptions = snapshot.bettingOptions,
                     pot = snapshot.pots.sum(),
                     secondsRemaining = secondsRemaining,
-                    interactionsEnabled = !playback.isPlaying,
-                    onAction = RoomRuntime::sendAction,
+                    interactionsEnabled = !playback.isPlaying && roomState.connected && !actionPending,
+                    pending = actionPending,
+                    rejectionCode = actionFeedback?.errorCode.takeIf {
+                        actionFeedback?.phase == RoomRuntime.CommandPhase.REJECTED ||
+                            actionFeedback?.phase == RoomRuntime.CommandPhase.TIMED_OUT ||
+                            actionFeedback?.phase == RoomRuntime.CommandPhase.DISCONNECTED
+                    },
+                    onAction = { action, amount ->
+                        when {
+                            action == "FOLD" && "CHECK" in snapshot.legalActions -> confirmAction = "FOLD"
+                            action == "ALL_IN" -> confirmAction = "ALL_IN"
+                            else -> RoomRuntime.sendAction(action, amount)
+                        }
+                    },
                 )
                 else -> WaitingPlayerBar(
                     actingName = snapshot.players.firstOrNull { it.playerId == snapshot.actingPlayerId }?.nickname,
@@ -253,6 +333,9 @@ fun PokerTableScreen(
         }
         AnimatedVisibility(chatOpen, modifier = Modifier.align(Alignment.CenterEnd), enter = fadeIn(), exit = fadeOut()) {
             ChatDrawer(roomState.chat, onSendChat) { chatOpen = false }
+        }
+        if (standingsOpen && tournament != null) {
+            TournamentStandingsDialog(tournament, snapshot?.players.orEmpty()) { standingsOpen = false }
         }
         if (confirmShowCards) {
             AlertDialog(
@@ -270,8 +353,135 @@ fun PokerTableScreen(
                 },
             )
         }
+        confirmAction?.let { action ->
+            val allIn = action == "ALL_IN"
+            AlertDialog(
+                onDismissRequest = { if (!actionPending) confirmAction = null },
+                title = {
+                    Text(stringResource(if (allIn) R.string.all_in_confirm_title else R.string.fold_check_warning_title))
+                },
+                text = {
+                    Text(
+                        if (allIn) stringResource(
+                            R.string.all_in_confirm_body,
+                            snapshot?.bettingOptions?.allInTo ?: 0,
+                        ) else stringResource(R.string.fold_check_warning_body),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !actionPending && roomState.connected,
+                        onClick = {
+                            confirmAction = null
+                            RoomRuntime.sendAction(action, null)
+                        },
+                    ) {
+                        Text(stringResource(if (allIn) R.string.confirm_all_in else R.string.confirm_fold))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmAction = null }, enabled = !actionPending) {
+                        Text(stringResource(R.string.close))
+                    }
+                },
+            )
+        }
     }
     }
+}
+
+@Composable
+private fun TournamentHud(
+    tournament: TournamentSnapshot,
+    elapsedMillis: Long,
+    paused: Boolean,
+    onStandings: () -> Unit,
+) {
+    val nextRemaining = tournament.nextLevelAtActiveMillis?.minus(elapsedMillis)?.coerceAtLeast(0)
+    val rebuyRemaining = (tournament.rebuyEndsAtActiveMillis - elapsedMillis).coerceAtLeast(0)
+    Row(
+        Modifier.fillMaxWidth().cyberPanelStyle(CyberPurple).padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                stringResource(
+                    R.string.tournament_level_blinds,
+                    tournament.currentLevelIndex + 1,
+                    tournament.currentSmallBlind,
+                    tournament.currentBigBlind,
+                ),
+                color = CyberCyan,
+                fontWeight = FontWeight.Black,
+                fontSize = 12.sp,
+            )
+            Text(
+                when {
+                    paused -> stringResource(R.string.tournament_clock_paused)
+                    tournament.blindLevelPending -> stringResource(R.string.tournament_level_pending)
+                    nextRemaining == null -> stringResource(R.string.tournament_final_level)
+                    else -> stringResource(R.string.tournament_next_level, formatTournamentDuration(nextRemaining))
+                },
+                color = CyberTextMuted,
+                fontSize = 10.sp,
+            )
+        }
+        Text(
+            if (tournament.rebuysOpen) stringResource(
+                R.string.tournament_rebuy_remaining,
+                formatTournamentDuration(rebuyRemaining),
+            ) else stringResource(R.string.tournament_rebuy_closed),
+            color = if (tournament.rebuysOpen) CyberGold else CyberTextMuted,
+            fontSize = 10.sp,
+            textAlign = TextAlign.Center,
+        )
+        OutlinedButton(
+            onClick = onStandings,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = CyberMagenta),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp),
+            modifier = Modifier.height(38.dp),
+        ) { Text(stringResource(R.string.tournament_standings), fontSize = 10.sp) }
+    }
+}
+
+@Composable
+private fun TournamentStandingsDialog(
+    tournament: TournamentSnapshot,
+    players: List<PublicPlayer>,
+    onClose: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = {
+            Text(
+                if (tournament.status == TournamentStatus.COMPLETED) stringResource(R.string.tournament_result)
+                else stringResource(R.string.tournament_standings),
+            )
+        },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 430.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                tournament.championPlayerId?.let { championId ->
+                    val champion = players.firstOrNull { it.playerId == championId }?.nickname ?: championId
+                    Text(stringResource(R.string.tournament_champion, champion), color = CyberGold, fontWeight = FontWeight.Black)
+                }
+                tournament.standings.forEach { standing ->
+                    val name = players.firstOrNull { it.playerId == standing.playerId }?.nickname ?: standing.playerId
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("#${standing.rank ?: "—"}", color = CyberCyan, modifier = Modifier.width(38.dp))
+                        Text(name, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${standing.chips}", color = CyberTextMuted)
+                        standing.placementSharePercent?.let { Text("  $it%", color = CyberGold, fontWeight = FontWeight.Bold) }
+                    }
+                }
+                Text(stringResource(R.string.tournament_virtual_only), color = CyberTextMuted, fontSize = 10.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.close)) } },
+    )
 }
 
 @Composable
@@ -863,11 +1073,29 @@ private fun SettlementBar(
     nextHandSeconds: Int?,
     canStartNextHand: Boolean,
     canSave: Boolean,
+    localPlayerId: String?,
+    roomConfig: RoomConfig,
+    tournament: TournamentSnapshot?,
+    refillRequests: List<RefillRequestView>,
+    systemNotices: List<SystemNotice>,
+    isHost: Boolean,
+    commandPending: Boolean,
+    onRequestRefill: (Long) -> Boolean,
+    onDecideRefill: (String, Boolean) -> Boolean,
     onSave: () -> Boolean,
     onNextHand: () -> Unit,
 ) {
+    val self = players.firstOrNull { it.playerId == localPlayerId }
+    val selfRequest = refillRequests.lastOrNull {
+        it.playerId == localPlayerId && it.state == RefillRequestState.PENDING
+    }
+    var refillAmount by rememberSaveable(localPlayerId, roomConfig.initialStack) {
+        mutableStateOf((roomConfig.tournament?.rebuyAmount ?: roomConfig.initialStack).toString())
+    }
+    val refillValue = refillAmount.toLongOrNull()?.takeIf { it in 100..com.friendholdem.protocol.Protocol.MAX_CHIPS }
     Column(
-        Modifier.fillMaxWidth().cyberPanelStyle(CyberGold).padding(horizontal = 12.dp, vertical = 9.dp),
+        Modifier.fillMaxWidth().heightIn(max = 340.dp).cyberPanelStyle(CyberGold)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 9.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -883,6 +1111,77 @@ private fun SettlementBar(
                 color = CyberGold,
                 fontWeight = FontWeight.Bold,
             )
+        }
+        systemNotices.lastOrNull()?.let { notice ->
+            val name = players.firstOrNull { it.playerId == notice.playerId }?.nickname ?: notice.playerId.orEmpty()
+            val messageId = when (notice.key) {
+                "refill_approved_1" -> R.string.refill_approved_1
+                "refill_approved_2" -> R.string.refill_approved_2
+                "refill_approved_3" -> R.string.refill_approved_3
+                "refill_approved_4" -> R.string.refill_approved_4
+                else -> R.string.refill_approved_5
+            }
+            Text(
+                stringResource(messageId, name, notice.amount ?: 0),
+                color = CyberCyan,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (self?.chips == 0L && (tournament == null || tournament.rebuysOpen)) {
+            if (selfRequest != null) {
+                Text(
+                    stringResource(R.string.refill_waiting_approval),
+                    color = CyberGold,
+                    fontWeight = FontWeight.Bold,
+                )
+            } else {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = refillAmount,
+                        onValueChange = { if (roomConfig.tournament == null) refillAmount = it.filter(Char::isDigit).take(10) },
+                        modifier = Modifier.weight(1f),
+                        label = { Text(stringResource(R.string.refill_amount)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        enabled = roomConfig.tournament == null,
+                    )
+                    ActionButton(
+                        stringResource(R.string.request_refill),
+                        CyberPurple,
+                        Modifier.weight(1f),
+                        !commandPending && refillValue != null,
+                    ) { refillValue?.let(onRequestRefill) }
+                }
+            }
+        }
+        val pendingRefills = refillRequests.filter { it.state == RefillRequestState.PENDING }
+        if (isHost && pendingRefills.isNotEmpty()) {
+            Text(stringResource(R.string.refill_requests_title), color = CyberMagenta, fontWeight = FontWeight.Black)
+            pendingRefills.forEach { request ->
+                val name = players.firstOrNull { it.playerId == request.playerId }?.nickname ?: request.playerId
+                Column(Modifier.fillMaxWidth().cyberPanelStyle(CyberPurple).padding(7.dp)) {
+                    Text(stringResource(R.string.refill_request_line, name, request.amount), color = CyberText)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        ActionButton(
+                            stringResource(R.string.reject),
+                            Color(0xFF354052),
+                            Modifier.weight(1f),
+                            !commandPending,
+                        ) { onDecideRefill(request.requestId, false) }
+                        ActionButton(
+                            stringResource(R.string.approve),
+                            CyberCyan,
+                            Modifier.weight(1f),
+                            !commandPending,
+                        ) { onDecideRefill(request.requestId, true) }
+                    }
+                }
+            }
         }
         if (canSave) {
             OutlinedButton(onClick = { onSave() }, colors = ButtonDefaults.outlinedButtonColors(contentColor = CyberCyan)) {
@@ -901,15 +1200,51 @@ private fun SettlementBar(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ActionBar(legalActions: List<String>, bettingOptions: BettingOptionsPayload?, pot: Long, secondsRemaining: Int?, interactionsEnabled: Boolean, onAction: (String, Long?) -> Unit) {
+private fun ActionBar(
+    legalActions: List<String>,
+    bettingOptions: BettingOptionsPayload?,
+    pot: Long,
+    secondsRemaining: Int?,
+    interactionsEnabled: Boolean,
+    pending: Boolean,
+    rejectionCode: String?,
+    onAction: (String, Long?) -> Unit,
+) {
     val legal = legalActions.toSet()
     val aggressive = if ("BET" in legal) "BET" else "RAISE"
     var raiseExpanded by rememberSaveable(bettingOptions?.minRaiseTo, bettingOptions?.maxRaiseTo) { mutableStateOf(false) }
     var amountInput by rememberSaveable(bettingOptions?.minRaiseTo, bettingOptions?.maxRaiseTo) { mutableStateOf(bettingOptions?.minRaiseTo?.toString().orEmpty()) }
     val validAmount = validRaiseAmount(amountInput, bettingOptions?.minRaiseTo, bettingOptions?.maxRaiseTo)
     Column(Modifier.fillMaxWidth().cyberPanelStyle(CyberMagenta).padding(horizontal = 10.dp, vertical = 8.dp)) {
-        if (!interactionsEnabled) Text(stringResource(R.string.playing_table_action), color = CyberGold, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp))
-        else if (secondsRemaining != null && bettingOptions != null) Text(stringResource(R.string.action_countdown, secondsRemaining), color = CyberGold, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp))
+        when {
+            pending -> Text(
+                stringResource(R.string.action_submitted),
+                color = CyberGold,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
+            )
+            !interactionsEnabled -> Text(
+                stringResource(R.string.playing_table_action),
+                color = CyberGold,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
+            )
+            secondsRemaining != null && bettingOptions != null -> Text(
+                stringResource(R.string.action_countdown, secondsRemaining),
+                color = CyberGold,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
+            )
+        }
+        rejectionCode?.let {
+            Text(
+                stringResource(R.string.action_rejected, it),
+                color = CyberDanger,
+                fontSize = 11.sp,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 5.dp),
+                textAlign = TextAlign.Center,
+            )
+        }
         if (raiseExpanded && bettingOptions != null) {
             Text(stringResource(R.string.raise_context, pot, bettingOptions.currentBet, bettingOptions.minRaiseTo ?: 0, bettingOptions.maxRaiseTo ?: 0), color = Color(0xFFB8CBC4), style = MaterialTheme.typography.labelSmall)
             Spacer(Modifier.height(5.dp))
@@ -953,7 +1288,12 @@ private fun ActionBar(legalActions: List<String>, bettingOptions: BettingOptions
         Spacer(Modifier.height(7.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             ActionButton(if (aggressive == "BET") stringResource(R.string.bet_exact) else stringResource(R.string.raise_exact), CyberMagenta, Modifier.weight(2f), interactionsEnabled && aggressive in legal && bettingOptions?.minRaiseTo != null) { raiseExpanded = !raiseExpanded }
-            ActionButton(stringResource(R.string.all_in_value, bettingOptions?.allInTo ?: 0), CyberDanger, Modifier.weight(1f), interactionsEnabled && "ALL_IN" in legal) { onAction("ALL_IN", null) }
+            ActionButton(
+                stringResource(R.string.all_in_value, bettingOptions?.allInTo ?: 0),
+                CyberDanger,
+                Modifier.weight(1f),
+                interactionsEnabled && "ALL_IN" in legal && bettingOptions != null,
+            ) { onAction("ALL_IN", null) }
         }
     }
 }

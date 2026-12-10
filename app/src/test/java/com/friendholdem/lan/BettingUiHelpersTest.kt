@@ -19,6 +19,14 @@ class BettingUiHelpersTest {
         assertEquals(120_000L, turnDeadlineEpochMillis(100_000L, botActed = false))
     }
 
+    @Test fun tournamentClockIsUnboundedAndFormatsMinutes() {
+        assertEquals(905_000L, tournamentElapsedMillis(900_000, 10_000, true, 15_000))
+        assertEquals(900_000L, tournamentElapsedMillis(900_000, 10_000, false, 15_000))
+        assertEquals("15:00", formatTournamentDuration(900_000))
+        assertEquals("00:01", formatTournamentDuration(1))
+        assertEquals("00:00", formatTournamentDuration(-1))
+    }
+
     @Test fun raiseAmountMustBeNumericAndInRange() {
         assertEquals(300L, validRaiseAmount("300", 200, 500))
         assertNull(validRaiseAmount("199", 200, 500))

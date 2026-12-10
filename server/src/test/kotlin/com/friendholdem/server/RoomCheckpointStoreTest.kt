@@ -2,6 +2,9 @@ package com.friendholdem.server
 
 import com.friendholdem.protocol.PlayerParticipationStatus
 import com.friendholdem.protocol.RoomRunState
+import com.friendholdem.tournament.SmallTournamentPreset
+import com.friendholdem.tournament.TournamentEntrant
+import com.friendholdem.tournament.TournamentState
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -23,6 +26,11 @@ class RoomCheckpointStoreTest {
             handNumber = 12,
             runState = RoomRunState.ACTIVE,
             autoNextHand = true,
+            config = SmallTournamentPreset.roomConfig(),
+            tournamentState = TournamentState(
+                entrants = listOf(TournamentEntrant("p1", 2), TournamentEntrant("p2", 5)),
+                accumulatedActiveMillis = 1_234,
+            ),
         )
 
         store.save(checkpoint)

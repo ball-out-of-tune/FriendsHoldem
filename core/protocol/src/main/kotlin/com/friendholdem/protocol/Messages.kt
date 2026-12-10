@@ -4,18 +4,123 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 object Protocol {
-    const val MAJOR = 2
-    const val MINOR = 6
+    const val MAJOR = 3
+    const val MINOR = 2
     const val MAX_FRAME_BYTES = 64 * 1024
     const val MAX_CHAT_BYTES = 500
     const val MAX_RECENT_TABLE_EVENTS = 100
     const val MAX_TABLE_EVENT_CARDS = 5
     const val MAX_TABLE_EVENT_AWARDS = 9
+    const val MAX_PLAYERS = 9
+    const val MAX_CHIPS = 1_000_000_000L
+    const val MAX_SYSTEM_NOTICES = 20
     const val SERVICE_TYPE = "_lanholdem._tcp."
 }
 
 @Serializable
+enum class RoomGameMode { CASUAL, KNOCKOUT }
+
+@Serializable
+data class TournamentBlindLevel(
+    val smallBlind: Long,
+    val bigBlind: Long,
+) {
+    init { require(smallBlind > 0 && bigBlind > smallBlind && bigBlind <= Protocol.MAX_CHIPS) }
+}
+
+@Serializable
+data class TournamentConfig(
+    val presetId: String,
+    val levelDurationMillis: Long,
+    val blindLevels: List<TournamentBlindLevel>,
+    val rebuyDurationMillis: Long,
+    val rebuyAmount: Long,
+) {
+    init {
+        require(presetId.length in 1..64)
+        require(levelDurationMillis in 60_000..24 * 60 * 60_000L)
+        require(blindLevels.size in 1..12)
+        require(rebuyDurationMillis >= levelDurationMillis)
+        require(rebuyAmount in 100..Protocol.MAX_CHIPS)
+    }
+}
+
+@Serializable
+enum class TournamentStatus { NOT_STARTED, RUNNING, COMPLETED }
+
+@Serializable
+data class TournamentStanding(
+    val playerId: String,
+    val rank: Int? = null,
+    val chips: Long,
+    val eliminated: Boolean = false,
+    val rebuyPending: Boolean = false,
+    val placementSharePercent: Int? = null,
+) {
+    init {
+        require(playerId.isNotBlank())
+        require(rank == null || rank in 1..Protocol.MAX_PLAYERS)
+        require(chips in 0..Protocol.MAX_CHIPS)
+        require(placementSharePercent == null || placementSharePercent in 0..100)
+    }
+}
+
+@Serializable
+data class TournamentSnapshot(
+    val presetId: String,
+    val status: TournamentStatus,
+    val rosterLocked: Boolean,
+    val entrantCount: Int,
+    val activeElapsedMillis: Long,
+    val clockAsOfEpochMillis: Long,
+    val timerRunning: Boolean,
+    val currentLevelIndex: Int,
+    val currentSmallBlind: Long,
+    val currentBigBlind: Long,
+    val nextLevelAtActiveMillis: Long? = null,
+    val blindLevelPending: Boolean = false,
+    val rebuyEndsAtActiveMillis: Long,
+    val rebuysOpen: Boolean,
+    val rebuyAmount: Long,
+    val standings: List<TournamentStanding> = emptyList(),
+    val championPlayerId: String? = null,
+) {
+    init {
+        require(presetId.length in 1..64)
+        require(entrantCount in 0..Protocol.MAX_PLAYERS)
+        require(activeElapsedMillis >= 0 && clockAsOfEpochMillis >= 0)
+        require(currentLevelIndex >= 0)
+        require(currentSmallBlind > 0 && currentBigBlind > currentSmallBlind)
+        require(nextLevelAtActiveMillis == null || nextLevelAtActiveMillis > activeElapsedMillis)
+        require(rebuyEndsAtActiveMillis >= 0 && rebuyAmount in 100..Protocol.MAX_CHIPS)
+        require(standings.size <= Protocol.MAX_PLAYERS)
+    }
+}
+
+@Serializable
+data class RoomConfig(
+    val gameMode: RoomGameMode = RoomGameMode.CASUAL,
+    val initialStack: Long = 1_000,
+    val smallBlind: Long = 10,
+    val bigBlind: Long = 20,
+    val maxPlayers: Int = Protocol.MAX_PLAYERS,
+    val rulesVersion: Int = 1,
+    val tournament: TournamentConfig? = null,
+) {
+    init {
+        require(initialStack in 100..Protocol.MAX_CHIPS) { "Invalid initial stack" }
+        require(smallBlind in 1 until bigBlind) { "Invalid small blind" }
+        require(bigBlind <= initialStack && bigBlind <= Protocol.MAX_CHIPS) { "Invalid big blind" }
+        require(maxPlayers in 2..Protocol.MAX_PLAYERS) { "Invalid player limit" }
+        require(rulesVersion > 0) { "Invalid rules version" }
+    }
+}
+
+@Serializable
 sealed interface WireMessage
+
+@Serializable
+enum class AuthIntent { REGISTER, PASSWORD_LOGIN, TOKEN_LOGIN }
 
 @Serializable
 @SerialName("hello")
@@ -29,12 +134,27 @@ data class Hello(
     val resumeToken: String? = null,
     val admissionToken: String? = null,
     val hostCredential: String? = null,
-) : WireMessage
+    val username: String? = null,
+    val password: String? = null,
+    val authToken: String? = null,
+    val devicePublicKey: String? = null,
+    val authIntent: AuthIntent? = null,
+) : WireMessage {
+    init {
+        require(nickname.length <= 40)
+        require(installationId.length <= 128)
+        require(username == null || username.length <= 64)
+        require(password == null || password.length <= 128)
+        require(authToken == null || authToken.length <= 256)
+        require(devicePublicKey == null || devicePublicKey.length <= 512)
+    }
+}
 
 @Serializable
 @SerialName("create_room_request")
 data class CreateRoomRequest(
     val requestId: String,
+    val config: RoomConfig = RoomConfig(),
 ) : WireMessage
 
 @Serializable
@@ -46,6 +166,7 @@ data class CreateRoomResponse(
     val hostCredential: String,
     val admissionToken: String,
     val expiresAtEpochMillis: Long,
+    val config: RoomConfig = RoomConfig(),
 ) : WireMessage
 
 @Serializable
@@ -84,6 +205,8 @@ data class Welcome(
     val protocolMinor: Int = 0,
     val hostPlayerId: String? = null,
     val capabilities: List<String> = emptyList(),
+    val accountId: String? = null,
+    val authToken: String? = null,
 ) : WireMessage
 
 @Serializable
@@ -92,7 +215,7 @@ enum class RoomRunState { ACTIVE, PAUSE_PENDING, PAUSED }
 @Serializable
 enum class CommandKind {
     TAKE_SEAT, LEAVE_SEAT, SET_READY, START_GAME, PLAYER_ACTION,
-    REFILL, SEND_CHAT, RETURN_TO_SEAT, END_ROOM, KICK_PLAYER,
+    REFILL, APPROVE_REFILL, REJECT_REFILL, SEND_CHAT, RETURN_TO_SEAT, END_ROOM, KICK_PLAYER,
     PAUSE_AFTER_HAND, CANCEL_PAUSE, RESUME_ROOM, ADD_TEST_BOT, SHOW_CARDS,
 }
 
@@ -103,6 +226,46 @@ data class PlayerActionPayload(
 )
 
 @Serializable
+data class RefillPayload(
+    val amount: Long,
+    val requestId: String? = null,
+) {
+    init { require(amount in 100..Protocol.MAX_CHIPS) { "Invalid refill amount" } }
+}
+
+@Serializable
+enum class RefillRequestState { PENDING, APPROVED, REJECTED }
+
+@Serializable
+data class RefillRequestView(
+    val requestId: String,
+    val playerId: String,
+    val amount: Long,
+    val state: RefillRequestState = RefillRequestState.PENDING,
+    val requestedAtEpochMillis: Long,
+) {
+    init {
+        require(requestId.isNotBlank() && playerId.isNotBlank())
+        require(amount in 100..Protocol.MAX_CHIPS)
+    }
+}
+
+@Serializable
+data class SystemNotice(
+    val noticeId: String,
+    val key: String,
+    val playerId: String? = null,
+    val amount: Long? = null,
+    val resultingRevision: Long,
+) {
+    init {
+        require(noticeId.isNotBlank() && key.length in 1..64)
+        require(amount == null || amount in 0..Protocol.MAX_CHIPS)
+        require(resultingRevision >= 0)
+    }
+}
+
+@Serializable
 @SerialName("command")
 data class ClientCommand(
     val commandId: String,
@@ -110,6 +273,7 @@ data class ClientCommand(
     val sessionId: String,
     val kind: CommandKind,
     val action: PlayerActionPayload? = null,
+    val refill: RefillPayload? = null,
     val text: String? = null,
     val targetPlayerId: String? = null,
 ) : WireMessage
@@ -127,7 +291,10 @@ data class CommandResult(
 enum class CardVisibility { HIDDEN, PRIVATE, SHOWDOWN, VOLUNTARY }
 
 @Serializable
-enum class PlayerParticipationStatus { PLAYING, SITTING_OUT, WAITING_NEXT_HAND, ELIMINATED }
+enum class PlayerParticipationStatus {
+    PLAYING, SITTING_OUT, WAITING_NEXT_HAND, WAITING_REFILL,
+    ELIMINATED, ELIMINATED_AWAITING_APPROVAL,
+}
 
 @Serializable
 data class PublicPlayer(
@@ -142,7 +309,15 @@ data class PublicPlayer(
     val cards: List<String?> = emptyList(),
     val cardVisibility: CardVisibility = CardVisibility.HIDDEN,
     val participationStatus: PlayerParticipationStatus = PlayerParticipationStatus.PLAYING,
-)
+) {
+    init {
+        require(playerId.isNotBlank() && nickname.length in 1..40)
+        require(seat == null || seat in 0 until Protocol.MAX_PLAYERS)
+        require(chips in 0..Protocol.MAX_CHIPS && streetBet in 0..Protocol.MAX_CHIPS)
+        require(cards.size <= 2)
+        require(cards.filterNotNull().all { runCatching { ProtocolCardCodec.decode(it) }.isSuccess })
+    }
+}
 
 @Serializable
 enum class TableEventKind {
@@ -218,6 +393,10 @@ data class StateSnapshot(
     val pots: List<Long>,
     val players: List<PublicPlayer>,
     val legalActions: List<String>,
+    val roomConfig: RoomConfig = RoomConfig(),
+    val refillRequests: List<RefillRequestView> = emptyList(),
+    val systemNotices: List<SystemNotice> = emptyList(),
+    val tournament: TournamentSnapshot? = null,
     val roomRunState: RoomRunState = RoomRunState.ACTIVE,
     val hostPlayerId: String? = null,
     val bettingOptions: BettingOptionsPayload? = null,
@@ -227,7 +406,18 @@ data class StateSnapshot(
     val autoNextHand: Boolean = true,
 ) : WireMessage {
     init {
-        require(tableEventCursor >= 0) { "Table event cursor must be non-negative" }
+        require(stateRevision >= 0 && tableEventCursor >= 0) { "Revisions must be non-negative" }
+        require(board.size <= 5 && board.distinct().size == board.size) { "Invalid board" }
+        require(board.all { runCatching { ProtocolCardCodec.decode(it) }.isSuccess }) { "Invalid board card" }
+        require(pots.all { it in 0..Protocol.MAX_CHIPS }) { "Invalid pot" }
+        require(players.size <= roomConfig.maxPlayers && players.map { it.playerId }.distinct().size == players.size) {
+            "Invalid players"
+        }
+        require(players.mapNotNull { it.seat }.distinct().size == players.mapNotNull { it.seat }.size) {
+            "Duplicate occupied seat"
+        }
+        require(refillRequests.size <= roomConfig.maxPlayers) { "Too many refill requests" }
+        require(systemNotices.size <= Protocol.MAX_SYSTEM_NOTICES) { "Too many system notices" }
         require(recentTableEvents.size <= Protocol.MAX_RECENT_TABLE_EVENTS) {
             "Too many recent table events"
         }

@@ -26,5 +26,10 @@ class FramedConnection(
         withContext(Dispatchers.IO) { codec.write(socket.getOutputStream(), message) }
     }
 
+    fun setReadTimeoutMillis(timeoutMillis: Int) {
+        require(timeoutMillis >= 0)
+        socket.soTimeout = timeoutMillis
+    }
+
     override fun close() = socket.close()
 }

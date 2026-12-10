@@ -3,6 +3,8 @@ package com.friendholdem.lan.network
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.SystemClock
+import com.friendholdem.auth.AccountCredentials
 import com.friendholdem.data.HandEntity
 import com.friendholdem.network.DiscoveredRoom
 import com.lanholdem.core.history.EngineHistoryAdapter
@@ -18,12 +20,15 @@ import com.lanholdem.core.rules.TablePlayer
 import com.lanholdem.core.rules.TestBotPolicy
 import com.lanholdem.core.rules.TimeoutPolicy
 import com.lanholdem.core.rules.actionAmountToBeforeAdvance
+import com.friendholdem.tournament.TournamentPolicy
+import com.friendholdem.tournament.TournamentState
 import com.friendholdem.network.GameConnection
 import com.friendholdem.network.LanGameClient
 import com.friendholdem.network.WebSocketGameClient
 import com.friendholdem.network.LanHostServer
 import com.friendholdem.network.NsdAdvertiser
 import com.friendholdem.network.NsdRoomDiscovery
+import com.friendholdem.protocol.AuthIntent
 import com.friendholdem.protocol.BettingOptionsPayload
 import com.friendholdem.protocol.CardVisibility
 import com.friendholdem.protocol.ChatMessage
@@ -42,9 +47,15 @@ import com.friendholdem.protocol.ProtocolCardCodec
 import com.friendholdem.protocol.ProtocolError
 import com.friendholdem.protocol.ResolveInviteRequest
 import com.friendholdem.protocol.ResolveInviteResponse
+import com.friendholdem.protocol.RefillPayload
+import com.friendholdem.protocol.RefillRequestState
+import com.friendholdem.protocol.RefillRequestView
+import com.friendholdem.protocol.RoomConfig
+import com.friendholdem.protocol.RoomGameMode
 import com.friendholdem.protocol.RoomRunState
 import com.friendholdem.protocol.PublicPlayer
 import com.friendholdem.protocol.StateSnapshot
+import com.friendholdem.protocol.SystemNotice
 import com.friendholdem.protocol.TableEvent
 import com.friendholdem.protocol.TableEventKind
 import com.friendholdem.protocol.Welcome
@@ -75,14 +86,24 @@ internal fun turnDeadlineEpochMillis(nowEpochMillis: Long, botActed: Boolean): L
 
 /** Process-local coordinator. HostGameService keeps this process alive while a room is open. */
 object RoomRuntime {
+    enum class CommandPhase { PENDING, SUCCEEDED, REJECTED, TIMED_OUT, DISCONNECTED }
+    data class CommandFeedback(
+        val commandId: String,
+        val operation: String,
+        val phase: CommandPhase,
+        val errorCode: String? = null,
+    )
+
     data class LobbyPlayer(
         val id: String,
         val nickname: String,
         val isHost: Boolean,
         val seat: Int,
         val connected: Boolean = true,
-        val chips: Long = 10_000,
+        val chips: Long = 1_000,
         val participation: PlayerParticipationStatus = PlayerParticipationStatus.PLAYING,
+        val installationId: String? = null,
+        val accountId: String? = null,
     )
     data class LobbyChat(val sender: String, val text: String, val sentAt: Long)
     data class UiState(
@@ -97,7 +118,9 @@ object RoomRuntime {
         val chat: List<LobbyChat> = emptyList(),
         val connected: Boolean = false,
         val roomRunState: RoomRunState = RoomRunState.ACTIVE,
+        val roomConfig: RoomConfig = RoomConfig(),
         val game: StateSnapshot? = null,
+        val commandFeedback: CommandFeedback? = null,
         val error: String? = null,
     ) {
         val isHost: Boolean get() = role == Role.HOST || role == Role.REMOTE_HOST
@@ -112,8 +135,11 @@ object RoomRuntime {
     private var advertiser: NsdAdvertiser? = null
     private var client: GameConnection? = null
     private var readJob: Job? = null
+    private var hostDisconnectJob: Job? = null
     private val peers = ConcurrentHashMap<String, LobbyPlayer>()
     private val peerSessions = ConcurrentHashMap<String, String>()
+    private val pendingCommands = ConcurrentHashMap<String, String>()
+    private val pendingCommandJobs = ConcurrentHashMap<String, Job>()
     private var revision = 0L
     private var hostNickname = ""
     private var gameState: EngineState? = null
@@ -122,8 +148,15 @@ object RoomRuntime {
     private var publicHostCredential: String? = null
     private var historyBuilder: HandEventChainBuilder? = null
     private var historyStore: AndroidHistoryStore? = null
+    private var secureAccountStore: SecureAccountStore? = null
+    private var lanAccountStore: LanAccountAuthorityStore? = null
+    private var currentAuthority: String? = null
+    private var currentUsername: String? = null
     private val voluntaryRevealed = linkedSetOf<String>()
     private val recentTableEvents = ArrayDeque<TableEvent>()
+    private val refillRequests = linkedMapOf<String, RefillRequestView>()
+    private val systemNotices = ArrayDeque<SystemNotice>()
+    private var refillNoticeIndex = 0
     private var tableEventCursor = 0L
     private var turnTimerGeneration = 0L
     private var turnTimerHand: Long? = null
@@ -132,12 +165,35 @@ object RoomRuntime {
     private var turnTimerJob: Job? = null
     private var nextHandAtEpochMillis: Long? = null
     private var nextHandJob: Job? = null
+    private var tournamentState: TournamentState? = null
+    private var tournamentRunningSinceElapsed: Long? = null
+    private var tournamentTimerGeneration = 0L
+    private var tournamentJob: Job? = null
     private var lastDealerSeat: Int? = null
     private var lastHandNumber = 0L
 
     private const val NEXT_HAND_DELAY_MILLIS = 8_000L
+    private const val COMMAND_TIMEOUT_MILLIS = 12_000L
+    const val OP_PLAYER_ACTION = "PLAYER_ACTION"
 
     fun discover(context: Context): Flow<List<DiscoveredRoom>> = NsdRoomDiscovery(context.applicationContext).rooms()
+
+    private fun startHostDisconnectCollector(host: LanHostServer) {
+        hostDisconnectJob?.cancel()
+        hostDisconnectJob = scope.launch {
+            host.disconnects.collect { connectionId ->
+                val player = peers.remove(connectionId) ?: return@collect
+                peerSessions.remove(connectionId)
+                revision++
+                _state.update { ui ->
+                    ui.copy(players = ui.players.map {
+                        if (it.id == player.id) it.copy(connected = false) else it
+                    })
+                }
+                broadcastSnapshot()
+            }
+        }
+    }
 
     fun observeHostHands(): Flow<List<HandEntity>> {
         val roomId = _state.value.roomId ?: return flowOf(emptyList())
@@ -147,12 +203,44 @@ object RoomRuntime {
     suspend fun replayFrames(handId: String): List<ReplayFrame> =
         historyStore?.replayFrames(handId, ReplayVisibility.FULL, "host").orEmpty()
 
-    fun host(context: Context, roomName: String, nickname: String): Int {
+    fun host(
+        context: Context,
+        roomName: String,
+        usernameInput: String,
+        nickname: String,
+        password: String,
+        authIntent: AuthIntent,
+        config: RoomConfig = RoomConfig(),
+    ): Int {
         closeConnections()
-        hostNickname = nickname.trim().take(18)
+        hostNickname = nickname.trim().take(24)
+        val username = AccountCredentials.normalizeUsername(usernameInput)
+        val authority = "lan:${InstallationIdentity.fingerprint()}"
+        secureAccountStore = SecureAccountStore(context.applicationContext)
+        lanAccountStore = LanAccountAuthorityStore(context.applicationContext)
+        val profile = secureAccountStore?.profile(authority, username)
+        val authentication = lanAccountStore?.authenticate(
+            Hello(
+                appVersion = "3.0.0",
+                nickname = hostNickname,
+                installationId = InstallationIdentity.id(context),
+                username = username,
+                password = password.takeIf { authIntent != AuthIntent.TOKEN_LOGIN },
+                authToken = profile?.authToken.takeIf { authIntent == AuthIntent.TOKEN_LOGIN },
+                devicePublicKey = InstallationIdentity.publicKeyBase64(),
+                authIntent = authIntent,
+            ),
+        ) ?: error("AUTH_STORE_UNAVAILABLE")
+        val account = authentication.account ?: error(authentication.errorCode ?: "AUTHENTICATION_FAILED")
+        currentAuthority = authority
+        currentUsername = username
+        secureAccountStore?.save(
+            SavedAuthorityProfile(authority, username, account.accountId, account.token),
+        )
         val roomId = randomToken(8)
         val inviteCode = SecureRandom().nextInt(1_000_000).toString().padStart(6, '0')
-        val host = LanHostServer().also { it.start() }
+        val fingerprint = InstallationIdentity.fingerprint()
+        val host = LanHostServer(sslContext = InstallationIdentity.tlsServerContext()).also { it.start() }
         server = host
         advertiser = runCatching {
             NsdAdvertiser(context.applicationContext).also {
@@ -163,19 +251,26 @@ object RoomRuntime {
                     roomId = roomId,
                     protocolVersion = Protocol.MAJOR,
                     runState = RoomRunState.ACTIVE.name,
+                    authorityFingerprint = fingerprint,
                 )
             }
         }.getOrNull()
-        val hostPlayer = LobbyPlayer("host", hostNickname, isHost = true, seat = 0)
+        val hostPlayer = LobbyPlayer(
+            "host", hostNickname, isHost = true, seat = 0,
+            chips = config.initialStack,
+            installationId = InstallationIdentity.id(context),
+            accountId = account.accountId,
+        )
         _state.value = UiState(
             role = Role.HOST,
             roomId = roomId,
             roomName = roomName.ifBlank { "$hostNickname's table" },
             inviteCode = inviteCode,
-            address = localEndpoint(context, host.port),
+            address = localEndpoint(context, host.port).takeIf(String::isNotBlank)?.let { "$it#$fingerprint" },
             localPlayerId = "host",
             players = listOf(hostPlayer),
             connected = true,
+            roomConfig = config,
         )
         historyStore = runCatching { AndroidHistoryStore(context.applicationContext) }.getOrNull()?.also { store ->
             scope.launch {
@@ -192,18 +287,29 @@ object RoomRuntime {
                 }
             }
         }
+        startHostDisconnectCollector(host)
         return host.port
     }
 
     suspend fun join(
+        context: Context,
         address: String,
+        usernameInput: String,
         nickname: String,
+        password: String,
+        authIntent: AuthIntent,
         installationId: String,
         expectedRoomId: String? = null,
         admissionToken: String? = null,
         appVersion: String = "0.3.0",
     ) {
         closeConnections()
+        val username = AccountCredentials.normalizeUsername(usernameInput)
+        val authority = address.trim().lowercase()
+        secureAccountStore = SecureAccountStore(context.applicationContext)
+        currentAuthority = authority
+        currentUsername = username
+        val profile = secureAccountStore?.profile(authority, username)
         val isWebSocket = address.trim().startsWith("ws://") || address.trim().startsWith("wss://")
         _state.value = UiState(
             role = Role.CLIENT,
@@ -214,10 +320,16 @@ object RoomRuntime {
             val connection: GameConnection = if (isWebSocket) {
                 WebSocketGameClient.connect(address.trim())
             } else {
-                val (host, port) = parseAddress(address)
-                LanGameClient.connect(host, port)
+                val (endpoint, fingerprint) = splitLanAddress(address)
+                val (host, port) = parseAddress(endpoint)
+                LanGameClient.connect(
+                    host,
+                    port,
+                    sslContext = InstallationIdentity.pinnedTlsClientContext(fingerprint),
+                )
             }
             client = connection
+            connection.setReadTimeoutMillis(10_000)
             connection.send(
                 Hello(
                     appVersion = appVersion,
@@ -225,6 +337,11 @@ object RoomRuntime {
                     nickname = nickname.trim().take(18),
                     installationId = installationId,
                     admissionToken = admissionToken,
+                    username = username,
+                    password = password.takeIf { authIntent != AuthIntent.TOKEN_LOGIN },
+                    authToken = profile?.authToken.takeIf { authIntent == AuthIntent.TOKEN_LOGIN },
+                    devicePublicKey = InstallationIdentity.publicKeyBase64(),
+                    authIntent = authIntent,
                 ),
             )
             val welcome = withTimeout(10_000L) {
@@ -234,6 +351,7 @@ object RoomRuntime {
                     else -> error("EXPECTED_WELCOME")
                 }
             }
+            connection.setReadTimeoutMillis(0)
             handleServerMessage(welcome)
             startClientReadLoop(connection)
         }.onFailure { error ->
@@ -245,21 +363,44 @@ object RoomRuntime {
     }
 
     suspend fun createPublicRoom(
+        context: Context,
         address: String,
+        usernameInput: String,
         nickname: String,
+        password: String,
+        authIntent: AuthIntent,
         installationId: String,
         roomName: String,
+        config: RoomConfig = RoomConfig(),
     ): Boolean {
         closeConnections()
-        _state.value = UiState(role = Role.CLIENT, roomKind = RoomKind.PUBLIC, roomName = roomName, connected = false)
+        val username = AccountCredentials.normalizeUsername(usernameInput)
+        val authority = address.trim().lowercase()
+        secureAccountStore = SecureAccountStore(context.applicationContext)
+        currentAuthority = authority
+        currentUsername = username
+        val profile = secureAccountStore?.profile(authority, username)
+        _state.value = UiState(
+            role = Role.CLIENT,
+            roomKind = RoomKind.PUBLIC,
+            roomName = roomName,
+            connected = false,
+            roomConfig = config,
+        )
+        var openingConnection: GameConnection? = null
         return runCatching {
-            val connection = WebSocketGameClient.connect(address)
+            val connection = withTimeout(10_000L) { WebSocketGameClient.connect(address) }
+                .also { openingConnection = it }
             val requestId = UUID.randomUUID().toString()
-            connection.send(CreateRoomRequest(requestId))
-            val created = when (val response = connection.read()) {
+            connection.send(CreateRoomRequest(requestId, config))
+            val created = when (val response = withTimeout(10_000L) { connection.read() }) {
                 is CreateRoomResponse -> response
                 is DirectoryError -> error(response.code)
                 else -> error("UNEXPECTED_DIRECTORY_RESPONSE")
+            }
+            val requestedTournament = config.tournament
+            if (requestedTournament != null && created.config.tournament?.presetId != requestedTournament.presetId) {
+                error("TOURNAMENT_SERVER_UPDATE_REQUIRED")
             }
             publicHostCredential = created.hostCredential
             _state.update {
@@ -268,6 +409,7 @@ object RoomRuntime {
                     inviteCode = created.inviteCode,
                     address = address,
                     roomName = roomName,
+                    roomConfig = created.config,
                 )
             }
             connection.send(
@@ -278,32 +420,55 @@ object RoomRuntime {
                     installationId = installationId,
                     admissionToken = created.admissionToken,
                     hostCredential = created.hostCredential,
+                    username = username,
+                    password = password.takeIf { authIntent != AuthIntent.TOKEN_LOGIN },
+                    authToken = profile?.authToken.takeIf { authIntent == AuthIntent.TOKEN_LOGIN },
+                    devicePublicKey = InstallationIdentity.publicKeyBase64(),
+                    authIntent = authIntent,
                 ),
             )
-            val welcome = connection.read() as? Welcome ?: error("EXPECTED_WELCOME")
+            val welcome = when (val response = withTimeout(10_000L) { connection.read() }) {
+                is Welcome -> response
+                is ProtocolError -> error(response.code)
+                else -> error("EXPECTED_WELCOME")
+            }
             client = connection
+            openingConnection = null
             handleServerMessage(welcome)
             startClientReadLoop(connection)
             true
         }.getOrElse { error ->
+            runCatching { openingConnection?.close() }
             _state.update { it.copy(error = error.message ?: "CREATE_PUBLIC_ROOM_FAILED", connected = false) }
             false
         }
     }
 
     suspend fun resolvePublicInvite(
+        context: Context,
         address: String,
         inviteCode: String,
+        usernameInput: String,
         nickname: String,
+        password: String,
+        authIntent: AuthIntent,
         installationId: String,
     ): Boolean {
         closeConnections()
+        val username = AccountCredentials.normalizeUsername(usernameInput)
+        val authority = address.trim().lowercase()
+        secureAccountStore = SecureAccountStore(context.applicationContext)
+        currentAuthority = authority
+        currentUsername = username
+        val profile = secureAccountStore?.profile(authority, username)
         _state.value = UiState(role = Role.CLIENT, roomKind = RoomKind.PUBLIC, inviteCode = inviteCode, address = address)
+        var openingConnection: GameConnection? = null
         return runCatching {
-            val connection = WebSocketGameClient.connect(address)
+            val connection = withTimeout(10_000L) { WebSocketGameClient.connect(address) }
+                .also { openingConnection = it }
             val requestId = UUID.randomUUID().toString()
             connection.send(ResolveInviteRequest(requestId, inviteCode))
-            val resolved = when (val response = connection.read()) {
+            val resolved = when (val response = withTimeout(10_000L) { connection.read() }) {
                 is ResolveInviteResponse -> response
                 is DirectoryError -> error(response.code)
                 else -> error("UNEXPECTED_DIRECTORY_RESPONSE")
@@ -315,14 +480,25 @@ object RoomRuntime {
                     nickname = nickname.trim().take(18),
                     installationId = installationId,
                     admissionToken = resolved.admissionToken,
+                    username = username,
+                    password = password.takeIf { authIntent != AuthIntent.TOKEN_LOGIN },
+                    authToken = profile?.authToken.takeIf { authIntent == AuthIntent.TOKEN_LOGIN },
+                    devicePublicKey = InstallationIdentity.publicKeyBase64(),
+                    authIntent = authIntent,
                 ),
             )
-            val welcome = connection.read() as? Welcome ?: error("EXPECTED_WELCOME")
+            val welcome = when (val response = withTimeout(10_000L) { connection.read() }) {
+                is Welcome -> response
+                is ProtocolError -> error(response.code)
+                else -> error("EXPECTED_WELCOME")
+            }
             client = connection
+            openingConnection = null
             handleServerMessage(welcome)
             startClientReadLoop(connection)
             true
         }.getOrElse { error ->
+            runCatching { openingConnection?.close() }
             _state.update { it.copy(error = error.message ?: "INVITE_NOT_FOUND", connected = false) }
             false
         }
@@ -333,6 +509,7 @@ object RoomRuntime {
             try {
                 while (true) handleServerMessage(connection.read())
             } catch (error: Exception) {
+                failAllPending(CommandPhase.DISCONNECTED, error.message ?: "CONNECTION_CLOSED")
                 _state.update { it.copy(connected = false, error = error.message ?: "Connection closed") }
             }
         }
@@ -346,12 +523,104 @@ object RoomRuntime {
         }
         if (_state.value.role != Role.HOST || gameState != null || _state.value.players.any { it.id.startsWith("bot-") }) return false
         val usedSeats = _state.value.players.mapTo(mutableSetOf()) { it.seat }
-        val seat = (0..8).firstOrNull { it !in usedSeats } ?: return false
-        val bot = LobbyPlayer("bot-1", "AI Tester", isHost = false, seat = seat)
+        val seat = (0 until _state.value.roomConfig.maxPlayers).firstOrNull { it !in usedSeats } ?: return false
+        val bot = LobbyPlayer(
+            "bot-1", "AI Tester", isHost = false, seat = seat,
+            chips = _state.value.roomConfig.initialStack,
+        )
         _state.update { it.copy(players = (it.players + bot).sortedBy(LobbyPlayer::seat)) }
         revision++
         scope.launch { broadcastSnapshot() }
         return true
+    }
+
+    private fun tournamentElapsedMillis(): Long {
+        val state = tournamentState ?: return 0
+        val running = tournamentRunningSinceElapsed ?: return state.accumulatedActiveMillis
+        return state.accumulatedActiveMillis + (SystemClock.elapsedRealtime() - running).coerceAtLeast(0)
+    }
+
+    private fun freezeTournamentClock() {
+        val state = tournamentState ?: return
+        tournamentState = state.copy(accumulatedActiveMillis = tournamentElapsedMillis())
+        tournamentRunningSinceElapsed = null
+        scheduleTournamentBoundary()
+    }
+
+    private fun resumeTournamentClock() {
+        val state = tournamentState ?: return
+        if (state.status != com.friendholdem.protocol.TournamentStatus.RUNNING ||
+            _state.value.roomRunState != RoomRunState.ACTIVE
+        ) return
+        if (tournamentRunningSinceElapsed == null) tournamentRunningSinceElapsed = SystemClock.elapsedRealtime()
+        scheduleTournamentBoundary()
+    }
+
+    private fun scheduleTournamentBoundary() {
+        tournamentTimerGeneration++
+        tournamentJob?.cancel(); tournamentJob = null
+        val state = tournamentState ?: return
+        val tournament = _state.value.roomConfig.tournament ?: return
+        if (state.status != com.friendholdem.protocol.TournamentStatus.RUNNING ||
+            _state.value.roomRunState != RoomRunState.ACTIVE || tournamentRunningSinceElapsed == null
+        ) return
+        val elapsed = tournamentElapsedMillis()
+        val boundary = listOfNotNull(
+            TournamentPolicy.nextLevelAt(tournament, elapsed),
+            tournament.rebuyDurationMillis.takeIf { elapsed < it },
+        ).minOrNull() ?: return
+        val generation = tournamentTimerGeneration
+        tournamentJob = scope.launch {
+            delay((boundary - elapsed).coerceAtLeast(1))
+            synchronized(this@RoomRuntime) {
+                if (generation != tournamentTimerGeneration) return@synchronized
+                reconcileTournamentBoundary()
+            }
+            publishAuthorityState()
+            scheduleTournamentBoundary()
+        }
+    }
+
+    private fun reconcileTournamentBoundary() {
+        val tournament = _state.value.roomConfig.tournament ?: return
+        val state = tournamentState ?: return
+        val elapsed = tournamentElapsedMillis()
+        val level = TournamentPolicy.levelIndex(tournament, elapsed)
+        if (level != state.appliedLevelIndex && gameState?.phase != HandPhase.BETTING) {
+            tournamentState = state.copy(appliedLevelIndex = level)
+            revision++
+        }
+        if (!TournamentPolicy.rebuysOpen(tournament, elapsed)) {
+            val pending = refillRequests.filterValues { it.state == RefillRequestState.PENDING }
+            pending.forEach { (id, request) ->
+                refillRequests[id] = request.copy(state = RefillRequestState.REJECTED)
+                _state.update { ui -> ui.copy(players = ui.players.map {
+                    if (it.id == request.playerId) it.copy(participation = PlayerParticipationStatus.ELIMINATED) else it
+                }) }
+            }
+            if (pending.isNotEmpty()) revision++
+            if (gameState?.phase != HandPhase.BETTING) finalizeTournamentEliminations(elapsed)
+        }
+    }
+
+    private fun finalizeTournamentEliminations(elapsed: Long = tournamentElapsedMillis()) {
+        val tournament = _state.value.roomConfig.tournament ?: return
+        var state = tournamentState ?: return
+        val stacks = _state.value.players.associate { it.id to it.chips }
+        state = state.copy(
+            eliminations = TournamentPolicy.finalEliminations(state, stacks, lastHandNumber),
+            accumulatedActiveMillis = elapsed,
+        )
+        state = TournamentPolicy.maybeComplete(
+            state, stacks, elapsed, tournament,
+            refillRequests.values.any { it.state == RefillRequestState.PENDING },
+        )
+        tournamentState = state
+        if (state.status == com.friendholdem.protocol.TournamentStatus.COMPLETED) {
+            cancelNextHand()
+            tournamentRunningSinceElapsed = null
+            tournamentJob?.cancel(); tournamentJob = null
+        }
     }
 
     fun startGame(): Boolean {
@@ -361,7 +630,9 @@ object RoomRuntime {
         }
         if (_state.value.role != Role.HOST) return false
         if (_state.value.roomRunState != RoomRunState.ACTIVE) return false
+        if (tournamentState?.status == com.friendholdem.protocol.TournamentStatus.COMPLETED) return false
         if (gameState?.phase == HandPhase.BETTING) return false
+        reconcileTournamentBoundary()
         val tablePlayers = _state.value.players
             .filter { it.participation == PlayerParticipationStatus.PLAYING && it.chips > 0 }
             .map { TablePlayer(it.id, it.nickname, it.seat, it.chips) }
@@ -372,13 +643,35 @@ object RoomRuntime {
         cancelNextHand()
         voluntaryRevealed.clear()
         recentTableEvents.clear()
+        val config = _state.value.roomConfig
+        val tournament = config.tournament
+        val elapsed = tournamentElapsedMillis()
+        val blind = tournament?.let { TournamentPolicy.level(it, elapsed) }
         gameState = PokerEngine.startHand(
-            tablePlayers, smallBlind = 50, bigBlind = 100,
+            tablePlayers,
+            smallBlind = blind?.smallBlind ?: config.smallBlind,
+            bigBlind = blind?.bigBlind ?: config.bigBlind,
             previousDealerSeat = lastDealerSeat,
             handNumber = lastHandNumber + 1,
         )
         revision++
         val currentGame = gameState ?: return false
+        if (tournament != null) {
+            val existing = tournamentState
+            tournamentState = if (existing == null) TournamentPolicy.lockRoster(
+                tablePlayers.map { it.id to it.seat },
+                tablePlayers.associate { it.id to it.chips },
+                currentGame.dealerSeat,
+            ) else TournamentPolicy.beginHand(
+                existing,
+                tablePlayers.associate { it.id to it.chips },
+                currentGame.dealerSeat,
+                elapsed,
+                tournament,
+            )
+            if (tournamentRunningSinceElapsed == null) tournamentRunningSinceElapsed = SystemClock.elapsedRealtime()
+            scheduleTournamentBoundary()
+        }
         appendTableEvent(kind = TableEventKind.HAND_STARTED)
         syncLobbyChips(currentGame)
         // Publish the empty board/new-hand boundary before any bot actions can advance the state.
@@ -491,30 +784,50 @@ object RoomRuntime {
         val restoredPlayers = checkpoint.players.mapNotNull { saved ->
             val participation = runCatching { PlayerParticipationStatus.valueOf(saved.participation) }.getOrNull()
                 ?: return@mapNotNull null
-            LobbyPlayer(saved.id, saved.nickname, saved.isHost, saved.seat, saved.connected, saved.chips, participation)
+            LobbyPlayer(
+                saved.id, saved.nickname, saved.isHost, saved.seat, saved.isHost, saved.chips,
+                participation, saved.installationId, saved.accountId,
+            )
         }
         if (restoredPlayers.none { it.isHost } || restoredPlayers.map { it.seat }.distinct().size != restoredPlayers.size) return false
-        val host = LanHostServer().also { it.start() }
+        val fingerprint = InstallationIdentity.fingerprint()
+        val host = LanHostServer(sslContext = InstallationIdentity.tlsServerContext()).also { it.start() }
         server = host
         historyStore = store
+        secureAccountStore = SecureAccountStore(context.applicationContext)
+        lanAccountStore = LanAccountAuthorityStore(context.applicationContext)
+        currentAuthority = "lan:${InstallationIdentity.fingerprint()}"
+        currentUsername = runCatching {
+            AccountCredentials.normalizeUsername(restoredPlayers.first { it.isHost }.nickname)
+        }.getOrNull()
         hostNickname = restoredPlayers.first { it.isHost }.nickname
         lastDealerSeat = checkpoint.dealerSeat
         lastHandNumber = checkpoint.handNumber
+        refillRequests.clear()
+        checkpoint.refillRequests.forEach { refillRequests[it.requestId] = it }
+        systemNotices.clear()
+        systemNotices.addAll(checkpoint.systemNotices.takeLast(Protocol.MAX_SYSTEM_NOTICES))
+        tournamentState = checkpoint.tournamentState
+        tournamentRunningSinceElapsed = null
         val inviteCode = SecureRandom().nextInt(1_000_000).toString().padStart(6, '0')
         _state.value = UiState(
             role = Role.HOST,
             roomId = checkpoint.roomId,
             roomName = checkpoint.roomName,
             inviteCode = inviteCode,
-            address = localEndpoint(context, host.port),
+            address = localEndpoint(context, host.port).takeIf(String::isNotBlank)?.let { "$it#$fingerprint" },
             localPlayerId = restoredPlayers.first { it.isHost }.id,
             players = restoredPlayers.sortedBy(LobbyPlayer::seat),
             connected = true,
             roomRunState = RoomRunState.PAUSED,
+            roomConfig = checkpoint.config,
         )
         advertiser = runCatching {
             NsdAdvertiser(context.applicationContext).also {
-                it.register(checkpoint.roomName, host.port, inviteCode, checkpoint.roomId, Protocol.MAJOR, RoomRunState.PAUSED.name)
+                it.register(
+                    checkpoint.roomName, host.port, inviteCode, checkpoint.roomId, Protocol.MAJOR,
+                    RoomRunState.PAUSED.name, fingerprint,
+                )
             }
         }.getOrNull()
         readJob = scope.launch {
@@ -527,6 +840,7 @@ object RoomRuntime {
                 }
             }
         }
+        startHostDisconnectCollector(host)
         return true
     }
 
@@ -536,7 +850,10 @@ object RoomRuntime {
             Role.HOST -> {
                 val pending = gameState?.phase == HandPhase.BETTING
                 _state.update { it.copy(roomRunState = if (pending) RoomRunState.PAUSE_PENDING else RoomRunState.PAUSED) }
-                if (!pending) clearTurnTimer()
+                if (!pending) {
+                    clearTurnTimer()
+                    freezeTournamentClock()
+                }
                 cancelNextHand()
                 revision++
                 scope.launch { publishRoomState() }
@@ -566,6 +883,7 @@ object RoomRuntime {
                 if (_state.value.roomRunState == RoomRunState.PAUSED) {
                     _state.update { it.copy(roomRunState = RoomRunState.ACTIVE) }
                     revision++
+                    resumeTournamentClock()
                     rescheduleNextHandIfPossible()
                     scope.launch { publishRoomState() }
                 }
@@ -589,43 +907,244 @@ object RoomRuntime {
             roomId = ui.roomId.orEmpty(),
             protocolVersion = Protocol.MAJOR,
             runState = ui.roomRunState.name,
+            authorityFingerprint = InstallationIdentity.fingerprint(),
         )
     }
 
-    private suspend fun sendRemoteCommand(kind: CommandKind) {
-        val session = clientSessionId ?: return
-        client?.send(
-            ClientCommand(
-                commandId = UUID.randomUUID().toString(),
-                expectedRevision = revision,
-                sessionId = session,
-                kind = kind,
-            ),
-        )
+    private suspend fun sendRemoteCommand(
+        kind: CommandKind,
+        operation: String = kind.name,
+        action: com.friendholdem.protocol.PlayerActionPayload? = null,
+        refill: com.friendholdem.protocol.RefillPayload? = null,
+        text: String? = null,
+        targetPlayerId: String? = null,
+    ): Boolean {
+        val session = clientSessionId ?: return false
+        val connection = client ?: return false
+        val commandId = UUID.randomUUID().toString()
+        val started = synchronized(this) {
+            if (pendingCommands.containsValue(operation)) false
+            else {
+                pendingCommands[commandId] = operation
+                true
+            }
+        }
+        if (!started) return false
+        _state.update {
+            it.copy(commandFeedback = CommandFeedback(commandId, operation, CommandPhase.PENDING), error = null)
+        }
+        pendingCommandJobs[commandId] = scope.launch {
+            delay(COMMAND_TIMEOUT_MILLIS)
+            completePendingCommand(commandId, CommandPhase.TIMED_OUT, "COMMAND_TIMEOUT")
+        }
+        return runCatching {
+            connection.send(
+                ClientCommand(
+                    commandId = commandId,
+                    expectedRevision = revision,
+                    sessionId = session,
+                    kind = kind,
+                    action = action,
+                    refill = refill,
+                    text = text,
+                    targetPlayerId = targetPlayerId,
+                ),
+            )
+            true
+        }.getOrElse { error ->
+            completePendingCommand(commandId, CommandPhase.DISCONNECTED, error.message ?: "SEND_FAILED")
+            false
+        }
     }
+
+    private fun completePendingCommand(commandId: String, phase: CommandPhase, errorCode: String? = null) {
+        val operation = pendingCommands.remove(commandId) ?: return
+        pendingCommandJobs.remove(commandId)?.cancel()
+        _state.update {
+            it.copy(
+                commandFeedback = CommandFeedback(commandId, operation, phase, errorCode),
+                error = errorCode.takeIf { phase != CommandPhase.SUCCEEDED },
+            )
+        }
+        if (phase == CommandPhase.SUCCEEDED) scope.launch {
+            delay(900)
+            _state.update { current ->
+                if (current.commandFeedback?.commandId == commandId) current.copy(commandFeedback = null) else current
+            }
+        }
+    }
+
+    private fun failAllPending(phase: CommandPhase, errorCode: String) {
+        pendingCommands.keys.toList().forEach { completePendingCommand(it, phase, errorCode) }
+    }
+
+    private fun beginLocalOperation(operation: String): String? {
+        val commandId = UUID.randomUUID().toString()
+        val started = synchronized(this) {
+            if (pendingCommands.containsValue(operation)) false
+            else {
+                pendingCommands[commandId] = operation
+                true
+            }
+        }
+        if (!started) return null
+        _state.update {
+            it.copy(commandFeedback = CommandFeedback(commandId, operation, CommandPhase.PENDING), error = null)
+        }
+        return commandId
+    }
+
+    private fun operationPending(operation: String): Boolean = pendingCommands.containsValue(operation)
 
     fun sendAction(action: String, amountTo: Long? = null) {
+        if (operationPending(OP_PLAYER_ACTION)) return
         when (_state.value.role) {
             Role.HOST -> {
-                if (applyGameAction("host", action, amountTo)) {
+                val commandId = beginLocalOperation(OP_PLAYER_ACTION) ?: return
+                val accepted = applyGameAction("host", action, amountTo)
+                if (accepted) {
                     val botActed = runBotTurns()
                     armTurnTimer(botActed)
                     scope.launch { publishGame() }
+                    completePendingCommand(commandId, CommandPhase.SUCCEEDED)
+                } else {
+                    completePendingCommand(commandId, CommandPhase.REJECTED, "ILLEGAL_ACTION")
                 }
             }
             Role.CLIENT, Role.REMOTE_HOST -> scope.launch {
-                val session = clientSessionId ?: return@launch
-                client?.send(
-                    ClientCommand(
-                        commandId = UUID.randomUUID().toString(),
-                        expectedRevision = revision,
-                        sessionId = session,
-                        kind = CommandKind.PLAYER_ACTION,
-                        action = com.friendholdem.protocol.PlayerActionPayload(action, amountTo),
-                    ),
+                sendRemoteCommand(
+                    kind = CommandKind.PLAYER_ACTION,
+                    operation = OP_PLAYER_ACTION,
+                    action = com.friendholdem.protocol.PlayerActionPayload(action, amountTo),
                 )
             }
             Role.NONE -> Unit
+        }
+    }
+
+    fun requestRefill(amount: Long): Boolean {
+        if (amount !in 100..Protocol.MAX_CHIPS || operationPending(CommandKind.REFILL.name)) return false
+        return when (_state.value.role) {
+            Role.HOST -> {
+                val commandId = beginLocalOperation(CommandKind.REFILL.name) ?: return false
+                val accepted = requestRefillAuthority("host", amount)
+                completePendingCommand(
+                    commandId,
+                    if (accepted) CommandPhase.SUCCEEDED else CommandPhase.REJECTED,
+                    if (accepted) null else "REFILL_NOT_AVAILABLE",
+                )
+                accepted
+            }
+            Role.CLIENT, Role.REMOTE_HOST -> {
+                scope.launch {
+                    sendRemoteCommand(
+                        CommandKind.REFILL,
+                        refill = RefillPayload(amount),
+                    )
+                }
+                true
+            }
+            Role.NONE -> false
+        }
+    }
+
+    fun decideRefill(requestId: String, approve: Boolean): Boolean {
+        val kind = if (approve) CommandKind.APPROVE_REFILL else CommandKind.REJECT_REFILL
+        if (!_state.value.isHost || operationPending(kind.name)) return false
+        return when (_state.value.role) {
+            Role.HOST -> {
+                val commandId = beginLocalOperation(kind.name) ?: return false
+                val accepted = decideRefillAuthority(requestId, approve)
+                completePendingCommand(
+                    commandId,
+                    if (accepted) CommandPhase.SUCCEEDED else CommandPhase.REJECTED,
+                    if (accepted) null else "REFILL_REQUEST_NOT_FOUND",
+                )
+                accepted
+            }
+            Role.REMOTE_HOST -> {
+                scope.launch {
+                    sendRemoteCommand(kind, refill = RefillPayload(_state.value.roomConfig.initialStack, requestId))
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    @Synchronized
+    private fun requestRefillAuthority(playerId: String, amount: Long): Boolean {
+        reconcileTournamentBoundary()
+        val tournament = _state.value.roomConfig.tournament
+        if (tournament != null && !TournamentPolicy.rebuysOpen(tournament, tournamentElapsedMillis())) return false
+        val effectiveAmount = tournament?.rebuyAmount ?: amount
+        if (tournament != null && amount != tournament.rebuyAmount) return false
+        val player = _state.value.players.firstOrNull { it.id == playerId } ?: return false
+        if (player.chips != 0L || effectiveAmount !in 100..Protocol.MAX_CHIPS) return false
+        if (gameState?.phase == HandPhase.BETTING && gameState?.players?.any { it.id == playerId } == true) return false
+        if (refillRequests.values.any { it.playerId == playerId && it.state == RefillRequestState.PENDING }) return false
+        refillRequests.entries.removeIf { it.value.playerId == playerId }
+        val request = RefillRequestView(
+            requestId = UUID.randomUUID().toString(),
+            playerId = playerId,
+            amount = effectiveAmount,
+            requestedAtEpochMillis = System.currentTimeMillis(),
+        )
+        refillRequests[request.requestId] = request
+        val participation = if (_state.value.roomConfig.gameMode == RoomGameMode.KNOCKOUT) {
+            PlayerParticipationStatus.ELIMINATED_AWAITING_APPROVAL
+        } else PlayerParticipationStatus.WAITING_REFILL
+        _state.update { ui -> ui.copy(players = ui.players.map { if (it.id == playerId) it.copy(participation = participation) else it }) }
+        revision++
+        publishAuthorityState()
+        return true
+    }
+
+    @Synchronized
+    private fun decideRefillAuthority(requestId: String, approve: Boolean): Boolean {
+        reconcileTournamentBoundary()
+        val tournament = _state.value.roomConfig.tournament
+        if (approve && tournament != null && !TournamentPolicy.rebuysOpen(tournament, tournamentElapsedMillis())) return false
+        val request = refillRequests[requestId]?.takeIf { it.state == RefillRequestState.PENDING } ?: return false
+        val player = _state.value.players.firstOrNull { it.id == request.playerId } ?: return false
+        if (player.chips != 0L) return false
+        refillRequests[requestId] = request.copy(
+            state = if (approve) RefillRequestState.APPROVED else RefillRequestState.REJECTED,
+        )
+        val participation = when {
+            approve && gameState?.phase == HandPhase.BETTING -> PlayerParticipationStatus.WAITING_NEXT_HAND
+            approve -> PlayerParticipationStatus.PLAYING
+            tournament != null && TournamentPolicy.rebuysOpen(tournament, tournamentElapsedMillis()) -> {
+                PlayerParticipationStatus.WAITING_REFILL
+            }
+            _state.value.roomConfig.gameMode == RoomGameMode.KNOCKOUT -> PlayerParticipationStatus.ELIMINATED
+            else -> PlayerParticipationStatus.WAITING_REFILL
+        }
+        _state.update { ui ->
+            ui.copy(players = ui.players.map {
+                if (it.id == player.id) it.copy(chips = if (approve) request.amount else 0, participation = participation) else it
+            })
+        }
+        revision++
+        if (approve) {
+            systemNotices += SystemNotice(
+                noticeId = UUID.randomUUID().toString(),
+                key = "refill_approved_${refillNoticeIndex++ % 5 + 1}",
+                playerId = player.id,
+                amount = request.amount,
+                resultingRevision = revision,
+            )
+            while (systemNotices.size > Protocol.MAX_SYSTEM_NOTICES) systemNotices.removeFirst()
+            rescheduleNextHandIfPossible()
+        }
+        publishAuthorityState()
+        return true
+    }
+
+    private fun publishAuthorityState() {
+        scope.launch {
+            if (gameState != null) publishGame() else broadcastSnapshot()
+            runCatching { persistCheckpoint() }
         }
     }
 
@@ -660,15 +1179,7 @@ object RoomRuntime {
                 scope.launch { server?.broadcast(message) }
             }
             Role.CLIENT, Role.REMOTE_HOST -> scope.launch {
-                client?.send(
-                    ClientCommand(
-                        commandId = UUID.randomUUID().toString(),
-                        expectedRevision = revision,
-                        sessionId = clientSessionId ?: return@launch,
-                        kind = CommandKind.SEND_CHAT,
-                        text = clean,
-                    ),
-                )
+                sendRemoteCommand(CommandKind.SEND_CHAT, text = clean)
             }
             Role.NONE -> Unit
         }
@@ -684,33 +1195,70 @@ object RoomRuntime {
             host.send(connectionId, ProtocolError("ROOM_MISMATCH"))
             return
         }
-        val nickname = hello.nickname.trim().take(18)
-        if (nickname.isBlank() || _state.value.players.any { it.nickname.equals(nickname, ignoreCase = true) }) {
+        val authentication = lanAccountStore?.authenticate(hello)
+        val account = authentication?.account
+        if (account == null) {
+            host.send(connectionId, ProtocolError(authentication?.errorCode ?: "AUTHENTICATION_FAILED"))
+            host.disconnect(connectionId)
+            return
+        }
+        peers.entries.filter { it.value.accountId == account.accountId }.forEach { (oldConnectionId, _) ->
+            peers.remove(oldConnectionId)
+            peerSessions.remove(oldConnectionId)
+            host.send(oldConnectionId, ProtocolError("SESSION_REPLACED"))
+            host.disconnect(oldConnectionId)
+        }
+        val nickname = hello.nickname.trim().take(24)
+        val recovered = _state.value.players.firstOrNull { it.accountId == account.accountId }
+        if (recovered == null && tournamentState?.entrants?.isNotEmpty() == true) {
+            host.send(connectionId, ProtocolError("TOURNAMENT_ROSTER_LOCKED"))
+            host.disconnect(connectionId)
+            return
+        }
+        if (nickname.isBlank() || (recovered == null && _state.value.players.any {
+                it.nickname.equals(nickname, ignoreCase = true)
+            })) {
             host.send(connectionId, ProtocolError("INVALID_OR_DUPLICATE_NICKNAME"))
             return
         }
-        if (_state.value.players.size >= 9) {
+        if (recovered == null && _state.value.players.size >= _state.value.roomConfig.maxPlayers) {
             host.send(connectionId, ProtocolError("ROOM_FULL"))
             return
         }
-        val usedSeats = _state.value.players.mapTo(mutableSetOf()) { it.seat }
-        val seat = (0..8).first { it !in usedSeats }
-        val participation = if (gameState?.phase == HandPhase.BETTING) {
-            PlayerParticipationStatus.WAITING_NEXT_HAND
-        } else {
-            PlayerParticipationStatus.PLAYING
+        val player = recovered?.copy(connected = true) ?: run {
+            val usedSeats = _state.value.players.mapTo(mutableSetOf()) { it.seat }
+            val seat = (0 until _state.value.roomConfig.maxPlayers).first { it !in usedSeats }
+            val participation = if (gameState?.phase == HandPhase.BETTING) {
+                PlayerParticipationStatus.WAITING_NEXT_HAND
+            } else PlayerParticipationStatus.PLAYING
+            LobbyPlayer(
+                UUID.randomUUID().toString(), nickname, isHost = false, seat = seat,
+                chips = _state.value.roomConfig.initialStack,
+                participation = participation,
+                installationId = hello.installationId,
+                accountId = account.accountId,
+            )
         }
-        val player = LobbyPlayer(UUID.randomUUID().toString(), nickname, isHost = false, seat = seat, participation = participation)
         peers[connectionId] = player
         val session = randomToken(16)
         peerSessions[connectionId] = session
         revision++
         _state.update { ui ->
-            ui.copy(players = (ui.players + player).distinctBy(LobbyPlayer::id).sortedBy(LobbyPlayer::seat))
+            ui.copy(players = (ui.players.filterNot { it.id == player.id } + player).sortedBy(LobbyPlayer::seat))
         }
         host.send(
             connectionId,
-            Welcome(player.id, session, randomToken(24), _state.value.roomId.orEmpty(), 1, revision),
+            Welcome(
+                player.id, session, randomToken(24), _state.value.roomId.orEmpty(), 1, revision,
+                protocolMinor = Protocol.MINOR,
+                hostPlayerId = "host",
+                capabilities = buildList {
+                    addAll(listOf("accounts", "refill_approval", "action_feedback"))
+                    if (_state.value.roomConfig.tournament != null) add("tournament_v1")
+                },
+                accountId = account.accountId,
+                authToken = account.token,
+            ),
         )
         broadcastSnapshot()
     }
@@ -763,6 +1311,17 @@ object RoomRuntime {
                     connectionId,
                     CommandResult(command.commandId, changed, revision, if (changed) null else "INVALID_PARTICIPATION"),
                 )
+            }
+            CommandKind.REFILL -> {
+                val amount = command.refill?.amount
+                val accepted = amount != null && requestRefillAuthority(player.id, amount)
+                host.send(
+                    connectionId,
+                    CommandResult(command.commandId, accepted, revision, if (accepted) null else "REFILL_NOT_AVAILABLE"),
+                )
+            }
+            CommandKind.APPROVE_REFILL, CommandKind.REJECT_REFILL -> {
+                host.send(connectionId, CommandResult(command.commandId, false, revision, "NOT_HOST"))
             }
             CommandKind.SHOW_CARDS -> {
                 when (revealCards(player.id)) {
@@ -945,13 +1504,31 @@ object RoomRuntime {
             ui.copy(
                 roomRunState = if (ui.roomRunState == RoomRunState.PAUSE_PENDING) RoomRunState.PAUSED else ui.roomRunState,
                 players = ui.players.map { player ->
-                    if (player.participation == PlayerParticipationStatus.WAITING_NEXT_HAND) {
-                        player.copy(participation = PlayerParticipationStatus.PLAYING)
-                    } else player
+                    when {
+                        player.chips == 0L && !player.id.startsWith("bot-") -> player.copy(
+                            participation = when {
+                                ui.roomConfig.tournament?.let {
+                                    TournamentPolicy.rebuysOpen(it, tournamentElapsedMillis())
+                                } == true -> PlayerParticipationStatus.WAITING_REFILL
+                                ui.roomConfig.gameMode == RoomGameMode.KNOCKOUT -> PlayerParticipationStatus.ELIMINATED
+                                else -> PlayerParticipationStatus.WAITING_REFILL
+                            },
+                        )
+                        player.participation == PlayerParticipationStatus.WAITING_NEXT_HAND -> {
+                            player.copy(participation = PlayerParticipationStatus.PLAYING)
+                        }
+                        else -> player
+                    }
                 },
             )
         }
+        _state.value.roomConfig.tournament?.let { tournament ->
+            val elapsed = tournamentElapsedMillis()
+            reconcileTournamentBoundary()
+            if (!TournamentPolicy.rebuysOpen(tournament, elapsed)) finalizeTournamentEliminations(elapsed)
+        }
         if (_state.value.roomRunState == RoomRunState.PAUSED) {
+            freezeTournamentClock()
             cancelNextHand()
             scope.launch { persistCheckpoint() }
         } else {
@@ -1007,9 +1584,13 @@ object RoomRuntime {
             players = ui.players.map { player ->
                 AndroidHistoryStore.CheckpointPlayer(
                     player.id, player.nickname, player.isHost, player.seat, player.chips,
-                    player.participation.name, player.connected,
+                    player.participation.name, player.connected, player.installationId, player.accountId,
                 )
             },
+            config = ui.roomConfig,
+            refillRequests = refillRequests.values.toList(),
+            systemNotices = systemNotices.toList(),
+            tournamentState = tournamentState?.copy(accumulatedActiveMillis = tournamentElapsedMillis()),
         )
         return store.saveCheckpoint(checkpoint)
     }
@@ -1080,6 +1661,21 @@ object RoomRuntime {
         peers.forEach { (connectionId, player) -> server?.send(connectionId, snapshotFor(game, player.id)) }
     }
 
+    private fun tournamentSnapshot(): com.friendholdem.protocol.TournamentSnapshot? {
+        val tournament = _state.value.roomConfig.tournament ?: return null
+        val state = tournamentState ?: return null
+        return TournamentPolicy.snapshot(
+            state = state,
+            config = tournament,
+            activeElapsedMillis = tournamentElapsedMillis(),
+            clockAsOfEpochMillis = System.currentTimeMillis(),
+            timerRunning = tournamentRunningSinceElapsed != null && _state.value.roomRunState == RoomRunState.ACTIVE,
+            stacks = _state.value.players.associate { it.id to it.chips },
+            rebuyPending = refillRequests.values.filter { it.state == RefillRequestState.PENDING }
+                .mapTo(mutableSetOf()) { it.playerId },
+        )
+    }
+
     private fun snapshotFor(game: EngineState, viewerId: String): StateSnapshot {
         val normalShowdown = isNormalShowdown(game)
         val actingPlayer = game.players.firstOrNull { it.seat == game.actingSeat }
@@ -1114,9 +1710,10 @@ object RoomRuntime {
                     normalShowdown && !player.folded -> CardVisibility.SHOWDOWN
                     else -> CardVisibility.HIDDEN
                 }
+                val displayedStack = if (game.phase == HandPhase.COMPLETE) lobbyPlayer.chips else player?.stack ?: lobbyPlayer.chips
                 PublicPlayer(
                     lobbyPlayer.id, lobbyPlayer.nickname, lobbyPlayer.seat,
-                    player?.stack ?: lobbyPlayer.chips, player?.streetBet ?: 0,
+                    displayedStack, player?.streetBet ?: 0,
                     player?.folded ?: false, player?.allIn ?: false, lobbyPlayer.connected,
                     cards = when {
                         player == null -> emptyList()
@@ -1129,6 +1726,10 @@ object RoomRuntime {
             },
             legalActions = game.players.firstOrNull { it.id == viewerId }?.seat
                 ?.let { PokerEngine.legalActions(game, it).toList() }.orEmpty(),
+            roomConfig = _state.value.roomConfig,
+            refillRequests = refillRequests.values.toList(),
+            systemNotices = systemNotices.toList(),
+            tournament = tournamentSnapshot(),
             roomRunState = _state.value.roomRunState,
             hostPlayerId = "host",
             bettingOptions = bettingOptions,
@@ -1163,6 +1764,10 @@ object RoomRuntime {
                 )
             },
             legalActions = emptyList(),
+            roomConfig = ui.roomConfig,
+            refillRequests = refillRequests.values.toList(),
+            systemNotices = systemNotices.toList(),
+            tournament = tournamentSnapshot(),
             roomRunState = ui.roomRunState,
             hostPlayerId = "host",
         )
@@ -1174,6 +1779,21 @@ object RoomRuntime {
             is Welcome -> {
                 revision = message.stateRevision
                 clientPlayerId = message.playerId
+                val authority = currentAuthority
+                val username = currentUsername
+                val accountId = message.accountId
+                val authToken = message.authToken
+                if (authority != null && username != null && accountId != null && authToken != null) {
+                    secureAccountStore?.save(
+                        SavedAuthorityProfile(
+                            authority = authority,
+                            username = username,
+                            accountId = accountId,
+                            authToken = authToken,
+                            lastRoomId = message.roomId,
+                        ),
+                    )
+                }
                 clientSessionId = message.sessionId
                 _state.update {
                     it.copy(
@@ -1192,6 +1812,7 @@ object RoomRuntime {
                         connected = true,
                         role = if (current.localPlayerId == message.hostPlayerId) Role.REMOTE_HOST else current.role,
                         roomRunState = message.roomRunState,
+                        roomConfig = message.roomConfig,
                         game = message.takeIf { it.handId != null },
                         players = message.players.map { player ->
                             LobbyPlayer(
@@ -1203,8 +1824,19 @@ object RoomRuntime {
                 }
             }
             is ChatMessage -> appendChat(message)
+            is CommandResult -> {
+                revision = maxOf(revision, message.resultingRevision)
+                completePendingCommand(
+                    message.commandId,
+                    if (message.accepted) CommandPhase.SUCCEEDED else CommandPhase.REJECTED,
+                    message.errorCode,
+                )
+            }
             is Ping -> scope.launch { client?.send(Pong(message.nonce, revision)) }
-            is ProtocolError -> _state.update { it.copy(error = message.code, connected = false) }
+            is ProtocolError -> {
+                failAllPending(CommandPhase.DISCONNECTED, message.code)
+                _state.update { it.copy(error = message.code, connected = false) }
+            }
             else -> Unit
         }
     }
@@ -1224,16 +1856,30 @@ object RoomRuntime {
         clearTurnTimer()
         cancelNextHand()
         readJob?.cancel(); readJob = null
+        hostDisconnectJob?.cancel(); hostDisconnectJob = null
         advertiser?.close(); advertiser = null
         server?.close(); server = null
         client?.close(); client = null
-        peers.clear(); peerSessions.clear(); revision = 0
+        peers.clear(); peerSessions.clear()
+        pendingCommandJobs.values.forEach(Job::cancel); pendingCommandJobs.clear(); pendingCommands.clear()
+        revision = 0
         gameState = null; clientPlayerId = null; clientSessionId = null
         historyBuilder = null; historyStore = null; publicHostCredential = null
-        voluntaryRevealed.clear(); recentTableEvents.clear(); tableEventCursor = 0
+        secureAccountStore = null; lanAccountStore = null; currentAuthority = null; currentUsername = null
+        voluntaryRevealed.clear(); recentTableEvents.clear(); refillRequests.clear(); systemNotices.clear(); tableEventCursor = 0
         lastDealerSeat = null; lastHandNumber = 0
+        tournamentState = null; tournamentRunningSinceElapsed = null
+        tournamentJob?.cancel(); tournamentJob = null; tournamentTimerGeneration++
         scope.cancel()
         scope = newScope()
+    }
+
+    private fun splitLanAddress(value: String): Pair<String, String> {
+        val separator = value.lastIndexOf('#')
+        require(separator > 0 && separator < value.lastIndex) { "Use host:port#fingerprint" }
+        val fingerprint = value.substring(separator + 1).trim()
+        require(fingerprint.matches(Regex("[0-9a-fA-F]{64}"))) { "HOST_FINGERPRINT_REQUIRED" }
+        return value.substring(0, separator).trim() to fingerprint.lowercase()
     }
 
     private fun parseAddress(value: String): Pair<String, Int> {
@@ -1259,10 +1905,28 @@ object RoomRuntime {
         val preferred = if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
             activeAddresses.firstOrNull { it.hostAddress?.contains(':') == false } ?: activeAddresses.firstOrNull()
         } else null
-        val fallback = NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-            .flatMap { it.inetAddresses.toList() }
-            .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isMulticastAddress && it.hostAddress?.contains(':') == false }
+        val fallback = runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+                .filterNot { network ->
+                    val name = network.name.lowercase()
+                    name.startsWith("rmnet") || name.startsWith("tun") || name.startsWith("ppp")
+                }
+                .sortedBy { network ->
+                    val name = network.name.lowercase()
+                    when {
+                        "softap" in name || name.startsWith("ap") || name.startsWith("swlan") -> 0
+                        name.startsWith("wlan") || name.startsWith("wifi") -> 1
+                        name.startsWith("eth") -> 2
+                        else -> 3
+                    }
+                }
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull {
+                    !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isMulticastAddress &&
+                        it.hostAddress?.contains(':') == false
+                }
+        }.getOrNull()
         val address = (preferred ?: fallback)?.hostAddress?.substringBefore('%') ?: return ""
         return if (address.contains(':')) "[$address]:$port" else "$address:$port"
     }

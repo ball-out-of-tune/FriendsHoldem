@@ -15,8 +15,8 @@ android {
         applicationId = "com.friendholdem.lan"
         minSdk = 26
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.6.5"
+        versionCode = 23
+        versionName = "0.7.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
@@ -54,6 +54,8 @@ android {
 
 dependencies {
     implementation(project(":core:model"))
+    implementation(project(":core:auth"))
+    implementation(project(":core:tournament"))
     implementation(project(":core:rules"))
     implementation(project(":core:protocol"))
     implementation(project(":network"))

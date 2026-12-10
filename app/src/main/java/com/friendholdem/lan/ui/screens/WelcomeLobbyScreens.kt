@@ -16,6 +16,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -23,9 +24,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.friendholdem.auth.AccountCredentials
 import com.friendholdem.lan.R
 import com.friendholdem.lan.ui.components.CyberCard
 import com.friendholdem.lan.ui.components.CyberChoiceCard
@@ -39,27 +42,22 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.res.stringResource
 
 @Composable
-fun WelcomeScreen(nickname: String, onNicknameChange: (String) -> Unit, onContinue: () -> Unit) {
-    val expanded = isExpandedWindow()
+fun WelcomeScreen(onRegister: () -> Unit, onLogin: () -> Unit) {
     CyberScaffold { insets ->
-        CyberScrollContent(
-            contentPadding = insets,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (expanded) {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = CyberSpacing.xxl),
-                    horizontalArrangement = Arrangement.spacedBy(CyberSpacing.xxl),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    WelcomeBrand(Modifier.weight(1f))
-                    WelcomeForm(nickname, onNicknameChange, onContinue, Modifier.weight(1f))
+        CyberScrollContent(contentPadding = insets, modifier = Modifier.fillMaxWidth()) {
+            Spacer(Modifier.height(CyberSpacing.xxl))
+            WelcomeBrand(Modifier.fillMaxWidth())
+            Spacer(Modifier.height(CyberSpacing.xl))
+            CyberCard(Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.auth_choose_title), style = MaterialTheme.typography.headlineSmall)
+                Spacer(Modifier.height(CyberSpacing.xs))
+                Text(stringResource(R.string.auth_authority_local), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(CyberSpacing.lg))
+                CyberPrimaryButton(stringResource(R.string.login_account), onLogin)
+                Spacer(Modifier.height(CyberSpacing.sm))
+                androidx.compose.material3.OutlinedButton(onClick = onRegister, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.register_account))
                 }
-            } else {
-                Spacer(Modifier.height(CyberSpacing.xxl))
-                WelcomeBrand(Modifier.fillMaxWidth())
-                Spacer(Modifier.height(CyberSpacing.xl))
-                WelcomeForm(nickname, onNicknameChange, onContinue, Modifier.fillMaxWidth())
             }
             Spacer(Modifier.height(CyberSpacing.lg))
             Text(
@@ -88,29 +86,172 @@ private fun WelcomeBrand(modifier: Modifier) {
 }
 
 @Composable
-private fun WelcomeForm(
-    nickname: String,
-    onNicknameChange: (String) -> Unit,
-    onContinue: () -> Unit,
-    modifier: Modifier,
+fun RegisterScreen(
+    username: String,
+    displayName: String,
+    password: String,
+    confirmation: String,
+    error: String?,
+    onUsernameChange: (String) -> Unit,
+    onDisplayNameChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onConfirmationChange: (String) -> Unit,
+    onRegister: () -> Unit,
+    onLoginInstead: () -> Unit,
+    onBack: () -> Unit,
+) = AuthFormScreen(
+    registering = true,
+    username = username,
+    displayName = displayName,
+    password = password,
+    confirmation = confirmation,
+    error = error,
+    onUsernameChange = onUsernameChange,
+    onDisplayNameChange = onDisplayNameChange,
+    onPasswordChange = onPasswordChange,
+    onConfirmationChange = onConfirmationChange,
+    onSubmit = onRegister,
+    onAlternative = onLoginInstead,
+    onBack = onBack,
+)
+
+@Composable
+fun LoginScreen(
+    username: String,
+    password: String,
+    error: String?,
+    onUsernameChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onLogin: () -> Unit,
+    onUseSaved: (() -> Unit)?,
+    onRegisterInstead: () -> Unit,
+    onForgetSaved: () -> Unit,
+    onBack: () -> Unit,
+) = AuthFormScreen(
+    registering = false,
+    username = username,
+    displayName = "",
+    password = password,
+    confirmation = "",
+    error = error,
+    onUsernameChange = onUsernameChange,
+    onDisplayNameChange = {},
+    onPasswordChange = onPasswordChange,
+    onConfirmationChange = {},
+    onSubmit = onLogin,
+    onAlternative = onRegisterInstead,
+    onUseSaved = onUseSaved,
+    onForgetSaved = onForgetSaved,
+    onBack = onBack,
+)
+
+@Composable
+private fun AuthFormScreen(
+    registering: Boolean,
+    username: String,
+    displayName: String,
+    password: String,
+    confirmation: String,
+    error: String?,
+    onUsernameChange: (String) -> Unit,
+    onDisplayNameChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onConfirmationChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onAlternative: () -> Unit,
+    onBack: () -> Unit,
+    onUseSaved: (() -> Unit)? = null,
+    onForgetSaved: (() -> Unit)? = null,
 ) {
-    CyberCard(modifier) {
-        Text(stringResource(R.string.welcome_title), style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(CyberSpacing.xs))
-        Text(stringResource(R.string.welcome_body), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(CyberSpacing.lg))
-        OutlinedTextField(
-            value = nickname,
-            onValueChange = onNicknameChange,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(stringResource(R.string.nickname)) },
-            placeholder = { Text(stringResource(R.string.nickname_hint)) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { if (nickname.isNotBlank()) onContinue() }),
-        )
-        Spacer(Modifier.height(CyberSpacing.md))
-        CyberPrimaryButton(stringResource(R.string.continue_label), onContinue, nickname.isNotBlank())
+    val usernameValid = runCatching { AccountCredentials.normalizeUsername(username); true }.getOrDefault(false)
+    val passwordValid = AccountCredentials.isValidPassword(password)
+    val valid = usernameValid && passwordValid && (!registering || displayName.isNotBlank() && password == confirmation)
+    CyberScaffold(
+        title = stringResource(if (registering) R.string.register_account else R.string.login_account),
+        onBack = onBack,
+        backLabel = stringResource(R.string.back),
+    ) { insets ->
+        CyberScrollContent(contentPadding = insets) {
+            CyberCard(Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.auth_authority_local), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(CyberSpacing.md))
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { onUsernameChange(it.take(24)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.account_username)) },
+                    singleLine = true,
+                    isError = username.isNotEmpty() && !usernameValid,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                )
+                if (registering) {
+                    Spacer(Modifier.height(CyberSpacing.md))
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { onDisplayNameChange(it.take(24)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.display_name)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    )
+                }
+                Spacer(Modifier.height(CyberSpacing.md))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { onPasswordChange(it.take(128)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.password)) },
+                    supportingText = { Text(stringResource(R.string.password_any_length_hint)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = if (registering) ImeAction.Next else ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (valid) onSubmit() }),
+                )
+                if (registering) {
+                    Spacer(Modifier.height(CyberSpacing.md))
+                    OutlinedTextField(
+                        value = confirmation,
+                        onValueChange = { onConfirmationChange(it.take(128)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.confirm_password)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        isError = confirmation.isNotEmpty() && password != confirmation,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { if (valid) onSubmit() }),
+                    )
+                }
+                error?.let { code ->
+                    val message = when (code) {
+                        "ACCOUNT_EXISTS" -> stringResource(R.string.auth_error_account_exists)
+                        "INVALID_CREDENTIALS" -> stringResource(R.string.auth_error_invalid_credentials)
+                        "TOKEN_INVALID" -> stringResource(R.string.auth_error_token_invalid)
+                        "INVALID_USERNAME" -> stringResource(R.string.auth_error_invalid_username)
+                        "RATE_LIMITED" -> stringResource(R.string.auth_error_rate_limited)
+                        else -> code
+                    }
+                    Text(message, Modifier.fillMaxWidth().padding(top = CyberSpacing.sm), color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
+                }
+                Spacer(Modifier.height(CyberSpacing.md))
+                CyberPrimaryButton(
+                    stringResource(if (registering) R.string.register_and_continue else R.string.login_and_continue),
+                    onSubmit,
+                    valid,
+                )
+                onUseSaved?.let { useSaved ->
+                    Spacer(Modifier.height(CyberSpacing.xs))
+                    androidx.compose.material3.OutlinedButton(onClick = useSaved, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.use_saved_login))
+                    }
+                }
+                TextButton(onClick = onAlternative, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(if (registering) R.string.have_account_login else R.string.no_account_register))
+                }
+                onForgetSaved?.let { forget ->
+                    TextButton(onClick = forget, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.forget_saved_login)) }
+                }
+            }
+        }
     }
 }
 
@@ -120,11 +261,12 @@ fun LobbyScreen(
     onCreate: () -> Unit,
     onJoin: () -> Unit,
     onHistory: () -> Unit,
-    onRename: () -> Unit,
+    onSwitchAccount: () -> Unit,
+    onLogout: () -> Unit,
     onRecover: suspend () -> Boolean,
 ) {
     val expanded = isExpandedWindow()
-    var recovering by rememberSaveable { mutableStateOf(false) }
+    var recovering by remember { mutableStateOf(false) }
     var recoveryFailed by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     CyberScaffold { insets ->
@@ -134,7 +276,10 @@ fun LobbyScreen(
                     Text(stringResource(R.string.lobby), style = MaterialTheme.typography.headlineLarge)
                     Text(stringResource(R.string.greeting, nickname), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                TextButton(onClick = onRename) { Text(stringResource(R.string.edit_name)) }
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton(onClick = onSwitchAccount) { Text(stringResource(R.string.switch_account)) }
+                    TextButton(onClick = onLogout) { Text(stringResource(R.string.logout)) }
+                }
             }
             Spacer(Modifier.height(CyberSpacing.xl))
             if (expanded) {

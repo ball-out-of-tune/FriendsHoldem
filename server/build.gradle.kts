@@ -6,6 +6,8 @@ kotlin { jvmToolchain(21) }
 application { mainClass.set("com.friendholdem.server.MainKt") }
 dependencies {
     implementation(project(":core:model"))
+    implementation(project(":core:auth"))
+    implementation(project(":core:tournament"))
     implementation(project(":core:rules"))
     implementation(project(":core:protocol"))
     implementation(project(":core:history"))

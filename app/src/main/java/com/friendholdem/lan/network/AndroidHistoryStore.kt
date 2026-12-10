@@ -7,6 +7,10 @@ import com.friendholdem.data.AppDatabase
 import com.friendholdem.data.HandEntity
 import com.friendholdem.data.HandEventEntity
 import com.friendholdem.data.RoomEntity
+import com.friendholdem.protocol.RefillRequestView
+import com.friendholdem.protocol.RoomConfig
+import com.friendholdem.protocol.SystemNotice
+import com.friendholdem.tournament.TournamentState
 import com.lanholdem.core.history.HandEventEnvelope
 import com.lanholdem.core.history.HistoryJson
 import com.lanholdem.core.history.ReplayFrame
@@ -37,6 +41,8 @@ class AndroidHistoryStore(context: Context) {
         val chips: Long,
         val participation: String,
         val connected: Boolean,
+        val installationId: String? = null,
+        val accountId: String? = null,
     )
 
     @Serializable
@@ -47,6 +53,10 @@ class AndroidHistoryStore(context: Context) {
         val dealerSeat: Int?,
         val runState: String,
         val players: List<CheckpointPlayer>,
+        val config: RoomConfig = RoomConfig(),
+        val refillRequests: List<RefillRequestView> = emptyList(),
+        val systemNotices: List<SystemNotice> = emptyList(),
+        val tournamentState: TournamentState? = null,
     )
 
     private val dao = AppDatabase.get(context).gameDao()

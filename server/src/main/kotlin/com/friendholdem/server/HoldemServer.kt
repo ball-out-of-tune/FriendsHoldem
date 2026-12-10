@@ -7,6 +7,8 @@ import com.friendholdem.transport.jvm.WebSocketServer
 import com.lanholdem.core.history.EngineHistoryAdapter
 import com.lanholdem.core.history.HandEventChainBuilder
 import com.lanholdem.core.rules.*
+import com.friendholdem.tournament.TournamentPolicy
+import com.friendholdem.tournament.TournamentState
 import java.io.EOFException
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -42,6 +44,7 @@ class HoldemServer(
         Thread(task, "lanholdem-action-timeout").apply { isDaemon = true }
     }
     private val checkpointStore = RoomCheckpointStore(dataDirectory)
+    private val accountStore = AccountStore(dataDirectory)
     private val legacyRoom = Room(
         roomId = nodeId,
         audit = AuditLog(dataDirectory, nodeId),
@@ -52,11 +55,13 @@ class HoldemServer(
         scheduler = actionScheduler,
         nextHandDelayMillis = nextHandDelayMillis,
         checkpointStore = checkpointStore,
+        inviteCode = null,
+        requestedConfig = null,
         recovered = checkpointStore.load(nodeId),
     )
     private val directory = RoomDirectory(
         dataDirectory, actionScheduler, actionTimeoutMillis, nextHandDelayMillis, maxRooms,
-        directoryRequestsPerMinute, admissionTokenTtlMillis, checkpointStore,
+        directoryRequestsPerMinute, admissionTokenTtlMillis, checkpointStore, nodeId,
     )
     private val transport = if (rawTcpEnabled) SocketServer(host, requestedPort, ::serveConnection) else null
     private val webSocketTransport = requestedWsPort?.let { WebSocketServer(wsHost, it, wsPath, ::serveConnection) }
@@ -117,7 +122,13 @@ class HoldemServer(
                 connection.send(ProtocolError(code))
                 return
             }
-            if (!room.join(connection, first)) return
+            val authentication = accountStore.authenticate(first)
+            val account = authentication.account
+            if (account == null) {
+                connection.send(ProtocolError(authentication.errorCode ?: "AUTHENTICATION_FAILED"))
+                return
+            }
+            if (!room.join(connection, first, account)) return
             joinedRoom = room
             while (!connection.isClosed) {
                 when (val message = connection.receive()) {
@@ -159,6 +170,7 @@ private class RoomDirectory(
     private val requestsPerMinute: Int,
     private val tokenTtlMillis: Long,
     private val checkpointStore: RoomCheckpointStore,
+    private val legacyRoomId: String,
 ) {
     private data class Cached(val signature: String, val response: WireMessage)
     private data class Rate(var windowStart: Long, var count: Int)
@@ -168,6 +180,31 @@ private class RoomDirectory(
     private val byCode = linkedMapOf<String, String>()
     private val cache = linkedMapOf<String, Cached>()
     private val rates = mutableMapOf<String, Rate>()
+
+    init {
+        checkpointStore.loadAll()
+            .filter { it.roomId != legacyRoomId && it.inviteCode?.matches(Regex("\\d{6}")) == true }
+            .forEach { checkpoint ->
+                val code = checkNotNull(checkpoint.inviteCode)
+                if (code !in byCode && byId.size < maxRooms) {
+                    byId[checkpoint.roomId] = Room(
+                        roomId = checkpoint.roomId,
+                        audit = AuditLog(dataDirectory, checkpoint.roomId),
+                        staticAdmissionToken = null,
+                        hostCredentialHash = null,
+                        legacyHost = false,
+                        actionTimeoutMillis = actionTimeoutMillis,
+                        scheduler = scheduler,
+                        nextHandDelayMillis = nextHandDelayMillis,
+                        checkpointStore = checkpointStore,
+                        inviteCode = code,
+                        requestedConfig = null,
+                        recovered = checkpoint,
+                    )
+                    byCode[code] = checkpoint.roomId
+                }
+            }
+    }
 
     @Synchronized fun rooms(): List<Room> = byId.values.toList()
     @Synchronized fun room(roomId: String): Room? = byId[roomId]
@@ -182,14 +219,24 @@ private class RoomDirectory(
         do code = random.nextInt(1_000_000).toString().padStart(6, '0') while (code in byCode)
         val credential = token(32)
         val room = Room(
-            roomId, AuditLog(dataDirectory, roomId), null, sha256(credential), false,
-            actionTimeoutMillis, scheduler, nextHandDelayMillis, checkpointStore, null,
+            roomId = roomId,
+            audit = AuditLog(dataDirectory, roomId),
+            staticAdmissionToken = null,
+            hostCredentialHash = sha256(credential),
+            legacyHost = false,
+            actionTimeoutMillis = actionTimeoutMillis,
+            scheduler = scheduler,
+            nextHandDelayMillis = nextHandDelayMillis,
+            checkpointStore = checkpointStore,
+            inviteCode = code,
+            requestedConfig = request.config,
+            recovered = null,
         )
         byId[roomId] = room
         byCode[code] = roomId
         val admission = room.issueAdmission(tokenTtlMillis)
         val response = CreateRoomResponse(
-            request.requestId, roomId, code, credential, admission.first, admission.second,
+            request.requestId, roomId, code, credential, admission.first, admission.second, request.config,
         )
         return remember(remote, request.requestId, signature, response)
     }
@@ -245,11 +292,13 @@ private class Room(
     private val scheduler: ScheduledExecutorService,
     private val nextHandDelayMillis: Long,
     private val checkpointStore: RoomCheckpointStore,
+    private val inviteCode: String?,
+    requestedConfig: RoomConfig?,
     recovered: RoomCheckpoint?,
 ) {
     private data class Player(
-        val id: String, val nickname: String, val installationId: String, val seat: Int,
-        var chips: Long = 1_000, var connected: Boolean = true,
+        val id: String, val accountId: String?, val nickname: String, val installationId: String, val seat: Int,
+        var chips: Long, var connected: Boolean = true,
         var participation: PlayerParticipationStatus = PlayerParticipationStatus.PLAYING,
     )
     private data class Session(
@@ -257,12 +306,13 @@ private class Room(
         var lastPongNonce: Long? = null,
     )
 
+    private val config = recovered?.config ?: requestedConfig ?: RoomConfig()
     private val sessions = linkedMapOf<MessageConnection, Session>()
     private val players = recovered?.players?.mapTo(mutableListOf()) {
-        Player(it.id, it.nickname, it.installationId, it.seat, it.chips, false, it.participation)
+        Player(it.id, it.accountId, it.nickname, it.installationId, it.seat, it.chips, false, it.participation)
     } ?: mutableListOf()
     private val admissions = mutableMapOf<String, Long>()
-    private var hostPlayerId: String? = null
+    private var hostPlayerId: String? = recovered?.hostPlayerId
     private var revision = 0L
     private var handNumber = recovered?.handNumber ?: 0L
     private var lastDealerSeat: Int? = recovered?.dealerSeat
@@ -270,6 +320,12 @@ private class Room(
     private var historyBuilder: HandEventChainBuilder? = null
     private val voluntaryRevealed = mutableSetOf<String>()
     private val recentTableEvents = mutableListOf<TableEvent>()
+    private val refillRequests = recovered?.refillRequests
+        ?.associateByTo(linkedMapOf(), RefillRequestView::requestId) ?: linkedMapOf()
+    private val systemNotices = ArrayDeque<SystemNotice>().apply {
+        addAll(recovered?.systemNotices.orEmpty().takeLast(Protocol.MAX_SYSTEM_NOTICES))
+    }
+    private var refillNoticeIndex = 0
     private var tableEventCursor = 0L
     private var roomRunState = recovered?.runState ?: RoomRunState.ACTIVE
     private var autoNextHand = recovered?.autoNextHand ?: true
@@ -279,6 +335,10 @@ private class Room(
     private var actionFuture: ScheduledFuture<*>? = null
     private var nextHandAt: Long? = null
     private var nextHandFuture: ScheduledFuture<*>? = null
+    private var tournamentState: TournamentState? = recovered?.tournamentState
+    private var tournamentRunningSinceNanos: Long? = null
+    private var tournamentTimerGeneration = 0L
+    private var tournamentFuture: ScheduledFuture<*>? = null
 
     @Synchronized fun issueAdmission(ttlMillis: Long): Pair<String, Long> {
         val token = UUID.randomUUID().toString() + UUID.randomUUID().toString()
@@ -291,29 +351,41 @@ private class Room(
     @Synchronized fun rejectionFor(hello: Hello): String? {
         if (hello.roomId != null && hello.roomId != roomId) return "ROOM_ID_MISMATCH"
         if (staticAdmissionToken != null && hello.admissionToken != staticAdmissionToken) return "ADMISSION_DENIED"
-        if (hostCredentialHash != null) {
+        if (!legacyHost) {
             val token = hello.admissionToken ?: return "ADMISSION_DENIED"
-            val expiry = admissions.remove(token) ?: return "ADMISSION_DENIED"
+            val expiry = admissions[token] ?: return "ADMISSION_DENIED"
             if (expiry < System.currentTimeMillis()) return "ADMISSION_EXPIRED"
             val credential = hello.hostCredential
-            if (credential != null && !MessageDigest.isEqual(
+            if (hostCredentialHash != null && credential != null && !MessageDigest.isEqual(
                     hostCredentialHash, MessageDigest.getInstance("SHA-256").digest(credential.toByteArray())
                 )) return "HOST_CREDENTIAL_INVALID"
         }
         return null
     }
 
-    @Synchronized fun join(connection: MessageConnection, hello: Hello): Boolean {
+    @Synchronized fun join(connection: MessageConnection, hello: Hello, account: AuthenticatedAccount): Boolean {
         check(!closed)
         require(hello.nickname.isNotBlank() && hello.nickname.length <= 40)
         require(hello.installationId.isNotBlank())
-        val recoveredPlayer = players.firstOrNull { !it.connected && it.installationId == hello.installationId }
-        if (recoveredPlayer == null && players.size >= 9) {
+        val recoveredPlayer = players.firstOrNull { it.accountId == account.accountId }
+        if (recoveredPlayer == null && tournamentState?.entrants?.isNotEmpty() == true) {
+            connection.send(ProtocolError("TOURNAMENT_ROSTER_LOCKED")); connection.close(); return false
+        }
+        if (recoveredPlayer == null && players.size >= config.maxPlayers) {
             connection.send(ProtocolError("ROOM_FULL")); connection.close(); return false
         }
+        sessions.entries.filter { it.value.player.accountId == account.accountId }.forEach { (oldConnection, _) ->
+            sessions.remove(oldConnection)
+            runCatching { oldConnection.send(ProtocolError("SESSION_REPLACED")) }
+            oldConnection.close()
+        }
+        if (!legacyHost) hello.admissionToken?.let(admissions::remove)
         val player = recoveredPlayer ?: run {
-            val seat = (0..8).first { candidate -> players.none { it.seat == candidate } }
-            Player(UUID.randomUUID().toString(), hello.nickname.trim(), hello.installationId, seat).also(players::add)
+            val seat = (0 until config.maxPlayers).first { candidate -> players.none { it.seat == candidate } }
+            Player(
+                UUID.randomUUID().toString(), account.accountId, hello.nickname.trim(), hello.installationId, seat,
+                chips = config.initialStack,
+            ).also(players::add)
         }
         player.connected = true
         val seat = player.seat
@@ -326,7 +398,12 @@ private class Room(
         connection.send(Welcome(
             player.id, session.id, session.token, roomId, 1, revision,
             protocolMinor = Protocol.MINOR, hostPlayerId = hostPlayerId,
-            capabilities = listOf("websocket", "room_pause", "directory", "action_timeout"),
+            capabilities = buildList {
+                addAll(listOf("websocket", "room_pause", "directory", "action_timeout", "accounts", "refill_approval"))
+                if (config.tournament != null) add("tournament_v1")
+            },
+            accountId = account.accountId,
+            authToken = account.token,
         ))
         audit.append("player_joined", mapOf("playerId" to player.id, "seat" to seat, "host" to (player.id == hostPlayerId)))
         checkpointBetweenHands()
@@ -373,6 +450,9 @@ private class Room(
             CommandKind.SHOW_CARDS -> showCardsCommand(session, command)
             CommandKind.LEAVE_SEAT -> leaveSeatCommand(session, command)
             CommandKind.RETURN_TO_SEAT -> returnToSeatCommand(session, command)
+            CommandKind.REFILL -> requestRefillCommand(session, command)
+            CommandKind.APPROVE_REFILL -> decideRefillCommand(session, command, approve = true)
+            CommandKind.REJECT_REFILL -> decideRefillCommand(session, command, approve = false)
             else -> connection.send(CommandResult(command.commandId, false, revision, "UNSUPPORTED_COMMAND"))
         }
     }
@@ -430,14 +510,113 @@ private class Room(
         broadcastSnapshots()
     }
 
+    private fun requestRefillCommand(session: Session, command: ClientCommand) {
+        reconcileTournamentBoundary()
+        val payload = command.refill
+        val tournament = config.tournament
+        if (tournament != null && !TournamentPolicy.rebuysOpen(tournament, tournamentElapsedMillis())) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "TOURNAMENT_REBUY_CLOSED")); return
+        }
+        if (payload == null || session.player.chips != 0L) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "REFILL_NOT_AVAILABLE")); return
+        }
+        val activePlayer = game?.takeIf { it.phase == HandPhase.BETTING }?.players?.firstOrNull { it.id == session.player.id }
+        if (activePlayer != null) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "HAND_IN_PROGRESS")); return
+        }
+        if (refillRequests.values.any { it.playerId == session.player.id && it.state == RefillRequestState.PENDING }) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "REFILL_ALREADY_PENDING")); return
+        }
+        val amount = tournament?.rebuyAmount ?: payload.amount
+        if (tournament != null && payload.amount != tournament.rebuyAmount) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "INVALID_TOURNAMENT_REBUY_AMOUNT")); return
+        }
+        refillRequests.entries.removeIf { it.value.playerId == session.player.id }
+        val requestId = payload.requestId ?: UUID.randomUUID().toString()
+        refillRequests[requestId] = RefillRequestView(
+            requestId = requestId,
+            playerId = session.player.id,
+            amount = amount,
+            requestedAtEpochMillis = System.currentTimeMillis(),
+        )
+        session.player.participation = if (config.gameMode == RoomGameMode.KNOCKOUT) {
+            PlayerParticipationStatus.ELIMINATED_AWAITING_APPROVAL
+        } else PlayerParticipationStatus.WAITING_REFILL
+        revision++
+        checkpointBetweenHands()
+        audit.append("refill_requested", mapOf("playerId" to session.player.id, "amount" to amount, "requestId" to requestId))
+        session.connection.send(CommandResult(command.commandId, true, revision))
+        broadcastSnapshots()
+    }
+
+    private fun decideRefillCommand(session: Session, command: ClientCommand, approve: Boolean) {
+        if (!requireHost(session, command)) return
+        reconcileTournamentBoundary()
+        val tournament = config.tournament
+        if (approve && tournament != null && !TournamentPolicy.rebuysOpen(tournament, tournamentElapsedMillis())) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "TOURNAMENT_REBUY_CLOSED")); return
+        }
+        val payload = command.refill
+        val requestId = payload?.requestId
+        val request = requestId?.let(refillRequests::get)
+        if (request == null || request.state != RefillRequestState.PENDING) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "REFILL_REQUEST_NOT_FOUND")); return
+        }
+        val player = players.firstOrNull { it.id == request.playerId }
+        if (player == null || player.chips != 0L) {
+            session.connection.send(CommandResult(command.commandId, false, revision, "REFILL_NOT_AVAILABLE")); return
+        }
+        refillRequests[requestId] = request.copy(
+            state = if (approve) RefillRequestState.APPROVED else RefillRequestState.REJECTED,
+        )
+        if (approve) {
+            player.chips = request.amount
+            player.participation = if (game?.phase == HandPhase.BETTING) {
+                PlayerParticipationStatus.WAITING_NEXT_HAND
+            } else PlayerParticipationStatus.PLAYING
+        } else {
+            player.participation = when {
+                tournament != null && TournamentPolicy.rebuysOpen(tournament, tournamentElapsedMillis()) -> {
+                    PlayerParticipationStatus.WAITING_REFILL
+                }
+                config.gameMode == RoomGameMode.KNOCKOUT -> PlayerParticipationStatus.ELIMINATED
+                else -> PlayerParticipationStatus.WAITING_REFILL
+            }
+        }
+        revision++
+        if (approve) {
+            val notice = SystemNotice(
+                noticeId = UUID.randomUUID().toString(),
+                key = "refill_approved_${refillNoticeIndex++ % 5 + 1}",
+                playerId = player.id,
+                amount = request.amount,
+                resultingRevision = revision,
+            )
+            systemNotices += notice
+            while (systemNotices.size > Protocol.MAX_SYSTEM_NOTICES) systemNotices.removeFirst()
+        }
+        checkpointBetweenHands()
+        rescheduleNextHand()
+        audit.append(
+            if (approve) "refill_approved" else "refill_rejected",
+            mapOf("playerId" to player.id, "amount" to request.amount, "requestId" to requestId),
+        )
+        session.connection.send(CommandResult(command.commandId, true, revision))
+        broadcastSnapshots()
+    }
+
     private fun addTestBotCommand(session: Session, command: ClientCommand) {
         if (!requireHost(session, command)) return
-        if (game != null || players.size >= 9 || players.any { it.id.startsWith("bot-") }) {
+        if (game != null || players.size >= config.maxPlayers || players.any { it.id.startsWith("bot-") }) {
             session.connection.send(CommandResult(command.commandId, false, revision, "BOT_NOT_AVAILABLE"))
             return
         }
-        val seat = (0..8).first { candidate -> players.none { it.seat == candidate } }
-        val bot = Player("bot-${UUID.randomUUID()}", "AI Tester", "server-ai", seat, connected = true)
+        val seat = (0 until config.maxPlayers).first { candidate -> players.none { it.seat == candidate } }
+        val bot = Player(
+            "bot-${UUID.randomUUID()}", null, "AI Tester", "server-ai", seat,
+            chips = config.initialStack,
+            connected = true,
+        )
         players += bot
         revision++
         audit.append("test_bot_added", mapOf("playerId" to bot.id, "seat" to seat))
@@ -451,7 +630,10 @@ private class Room(
             session.connection.send(CommandResult(command.commandId, false, revision, "INVALID_ROOM_STATE")); return
         }
         roomRunState = if (game == null || game?.phase == HandPhase.COMPLETE) RoomRunState.PAUSED else RoomRunState.PAUSE_PENDING
-        if (roomRunState == RoomRunState.PAUSED) clearDeadline()
+        if (roomRunState == RoomRunState.PAUSED) {
+            clearDeadline()
+            freezeTournamentClock()
+        }
         cancelNextHand()
         revision++
         session.connection.send(CommandResult(command.commandId, true, revision))
@@ -474,6 +656,7 @@ private class Room(
             session.connection.send(CommandResult(command.commandId, false, revision, "INVALID_ROOM_STATE")); return
         }
         roomRunState = RoomRunState.ACTIVE; revision++
+        resumeTournamentClock()
         checkpointBetweenHands()
         rescheduleNextHand()
         session.connection.send(CommandResult(command.commandId, true, revision)); audit.append("room_resumed"); broadcastSnapshots()
@@ -490,17 +673,135 @@ private class Room(
         val error = startHand(); if (error == null) broadcastSnapshots(); return error == null
     }
 
+    private fun tournamentElapsedMillis(): Long {
+        val state = tournamentState ?: return 0
+        val running = tournamentRunningSinceNanos ?: return state.accumulatedActiveMillis
+        return state.accumulatedActiveMillis + ((System.nanoTime() - running) / 1_000_000L).coerceAtLeast(0)
+    }
+
+    private fun freezeTournamentClock() {
+        val state = tournamentState ?: return
+        tournamentState = state.copy(accumulatedActiveMillis = tournamentElapsedMillis())
+        tournamentRunningSinceNanos = null
+        scheduleTournamentBoundary()
+    }
+
+    private fun resumeTournamentClock() {
+        val state = tournamentState ?: return
+        if (state.status != TournamentStatus.RUNNING || roomRunState != RoomRunState.ACTIVE) return
+        if (tournamentRunningSinceNanos == null) tournamentRunningSinceNanos = System.nanoTime()
+        scheduleTournamentBoundary()
+    }
+
+    private fun scheduleTournamentBoundary() {
+        tournamentTimerGeneration++
+        tournamentFuture?.cancel(false)
+        tournamentFuture = null
+        val state = tournamentState ?: return
+        val tournament = config.tournament ?: return
+        if (state.status != TournamentStatus.RUNNING || roomRunState != RoomRunState.ACTIVE || tournamentRunningSinceNanos == null) return
+        val elapsed = tournamentElapsedMillis()
+        val nextLevel = TournamentPolicy.nextLevelAt(tournament, elapsed)
+        val nextBoundary = listOfNotNull(
+            nextLevel,
+            tournament.rebuyDurationMillis.takeIf { elapsed < it },
+        ).minOrNull() ?: return
+        val generation = tournamentTimerGeneration
+        val delayMillis = (nextBoundary - elapsed).coerceAtLeast(1)
+        tournamentFuture = scheduler.schedule({ onTournamentBoundary(generation) }, delayMillis, TimeUnit.MILLISECONDS)
+    }
+
+    @Synchronized private fun onTournamentBoundary(generation: Long) {
+        if (generation != tournamentTimerGeneration || closed) return
+        reconcileTournamentBoundary()
+        broadcastSnapshots()
+        scheduleTournamentBoundary()
+    }
+
+    private fun reconcileTournamentBoundary() {
+        val tournament = config.tournament ?: return
+        val state = tournamentState ?: return
+        val elapsed = tournamentElapsedMillis()
+        val newLevel = TournamentPolicy.levelIndex(tournament, elapsed)
+        if (newLevel != state.appliedLevelIndex && game?.phase != HandPhase.BETTING) {
+            tournamentState = state.copy(appliedLevelIndex = newLevel)
+            revision++
+            audit.append("tournament_level_changed", mapOf("level" to newLevel + 1))
+        }
+        if (!TournamentPolicy.rebuysOpen(tournament, elapsed)) {
+            val pending = refillRequests.filterValues { it.state == RefillRequestState.PENDING }
+            if (pending.isNotEmpty()) {
+                pending.forEach { (id, request) ->
+                    refillRequests[id] = request.copy(state = RefillRequestState.REJECTED)
+                    players.firstOrNull { it.id == request.playerId }?.participation = PlayerParticipationStatus.ELIMINATED
+                }
+                revision++
+            }
+            if (game?.phase != HandPhase.BETTING) finalizeTournamentEliminations(elapsed)
+        }
+    }
+
+    private fun finalizeTournamentEliminations(elapsed: Long = tournamentElapsedMillis()) {
+        val tournament = config.tournament ?: return
+        var state = tournamentState ?: return
+        val stacks = players.associate { it.id to it.chips }
+        val eliminations = TournamentPolicy.finalEliminations(state, stacks, handNumber)
+        state = state.copy(eliminations = eliminations, accumulatedActiveMillis = elapsed)
+        state = TournamentPolicy.maybeComplete(
+            state, stacks, elapsed, tournament,
+            refillRequests.values.any { it.state == RefillRequestState.PENDING },
+        )
+        tournamentState = state
+        if (state.status == TournamentStatus.COMPLETED) {
+            cancelNextHand()
+            tournamentRunningSinceNanos = null
+            tournamentFuture?.cancel(false)
+            tournamentFuture = null
+            audit.append("tournament_completed", mapOf("championPlayerId" to state.championPlayerId))
+        }
+    }
+
     private fun startHand(): String? {
+        if (tournamentState?.status == TournamentStatus.COMPLETED) return "TOURNAMENT_COMPLETE"
         if (roomRunState == RoomRunState.PAUSED) return "ROOM_PAUSED"
         if (roomRunState == RoomRunState.PAUSE_PENDING) return "ROOM_PAUSE_PENDING"
         if (game != null && game?.phase != HandPhase.COMPLETE) return "GAME_IN_PROGRESS"
+        reconcileTournamentBoundary()
         val seated = eligiblePlayers()
-        if (seated.size !in 2..9) return "NEED_2_TO_9_PLAYERS"
+        if (seated.size !in 2..config.maxPlayers) return "NEED_2_TO_${config.maxPlayers}_PLAYERS"
         cancelNextHand()
         handNumber++
         voluntaryRevealed.clear()
         recentTableEvents.clear()
-        game = PokerEngine.startHand(seated.map { TablePlayer(it.id, it.nickname, it.seat, it.chips) }, 5, 10, lastDealerSeat, handNumber)
+        val tournament = config.tournament
+        val elapsed = tournamentElapsedMillis()
+        val blind = tournament?.let { TournamentPolicy.level(it, elapsed) }
+        game = PokerEngine.startHand(
+            seated.map { TablePlayer(it.id, it.nickname, it.seat, it.chips) },
+            blind?.smallBlind ?: config.smallBlind,
+            blind?.bigBlind ?: config.bigBlind,
+            lastDealerSeat,
+            handNumber,
+        )
+        if (tournament != null) {
+            val currentGame = checkNotNull(game)
+            val existing = tournamentState
+            tournamentState = if (existing == null) {
+                TournamentPolicy.lockRoster(
+                    seated.map { it.id to it.seat },
+                    seated.associate { it.id to it.chips },
+                    currentGame.dealerSeat,
+                )
+            } else TournamentPolicy.beginHand(
+                existing,
+                seated.associate { it.id to it.chips },
+                currentGame.dealerSeat,
+                elapsed,
+                tournament,
+            )
+            if (tournamentRunningSinceNanos == null) tournamentRunningSinceNanos = System.nanoTime()
+            scheduleTournamentBoundary()
+        }
         lastDealerSeat = game?.dealerSeat
         val builder = HandEventChainBuilder(roomId, 1, handNumber.toString())
         historyBuilder = builder
@@ -640,12 +941,28 @@ private class Room(
             awards = awards,
         )
         appendTableEvent(kind = TableEventKind.HAND_COMPLETED, handId = state.handNumber)
-        players.filter { it.participation == PlayerParticipationStatus.WAITING_NEXT_HAND }.forEach {
+        players.filter { it.participation == PlayerParticipationStatus.WAITING_NEXT_HAND && it.chips > 0 }.forEach {
             it.participation = PlayerParticipationStatus.PLAYING
         }
-        players.filterNot { it.connected }.forEach { it.participation = PlayerParticipationStatus.SITTING_OUT }
+        val tournament = config.tournament
+        val elapsed = tournamentElapsedMillis()
+        players.filter { it.chips == 0L && !it.id.startsWith("bot-") }.forEach {
+            it.participation = when {
+                tournament != null && TournamentPolicy.rebuysOpen(tournament, elapsed) -> PlayerParticipationStatus.WAITING_REFILL
+                config.gameMode == RoomGameMode.KNOCKOUT -> PlayerParticipationStatus.ELIMINATED
+                else -> PlayerParticipationStatus.WAITING_REFILL
+            }
+        }
+        if (tournament != null) {
+            reconcileTournamentBoundary()
+            if (!TournamentPolicy.rebuysOpen(tournament, elapsed)) finalizeTournamentEliminations(elapsed)
+        }
+        players.filterNot { it.connected }.filter { it.chips > 0 }.forEach {
+            it.participation = PlayerParticipationStatus.SITTING_OUT
+        }
         if (roomRunState == RoomRunState.PAUSE_PENDING) {
             roomRunState = RoomRunState.PAUSED
+            freezeTournamentClock()
             audit.append("room_paused")
         }
         audit.append("hand_completed", mapOf("handId" to state.handNumber, "winners" to state.winners.toList()))
@@ -731,7 +1048,10 @@ private class Room(
 
     private fun rescheduleNextHand() {
         cancelNextHand()
-        if (closed || !autoNextHand || roomRunState != RoomRunState.ACTIVE || game?.phase != HandPhase.COMPLETE || eligiblePlayers().size < 2) return
+        if (closed || !autoNextHand || roomRunState != RoomRunState.ACTIVE ||
+            tournamentState?.status == TournamentStatus.COMPLETED ||
+            game?.phase != HandPhase.COMPLETE || eligiblePlayers().size < 2
+        ) return
         val deadline = System.currentTimeMillis() + nextHandDelayMillis
         nextHandAt = deadline
         nextHandFuture = scheduler.schedule({ startScheduledHand(deadline) }, nextHandDelayMillis, TimeUnit.MILLISECONDS)
@@ -754,12 +1074,20 @@ private class Room(
         checkpointStore.save(RoomCheckpoint(
             roomId = roomId,
             players = players.map {
-                CheckpointPlayer(it.id, it.nickname, it.installationId, it.seat, it.chips, it.participation)
+                CheckpointPlayer(
+                    it.id, it.nickname, it.installationId, it.seat, it.chips, it.participation, it.accountId,
+                )
             },
             dealerSeat = lastDealerSeat,
             handNumber = handNumber,
             runState = roomRunState,
             autoNextHand = autoNextHand,
+            config = config,
+            refillRequests = refillRequests.values.toList(),
+            systemNotices = systemNotices.toList(),
+            inviteCode = inviteCode,
+            hostPlayerId = hostPlayerId,
+            tournamentState = tournamentState?.copy(accumulatedActiveMillis = tournamentElapsedMillis()),
         ))
     }
 
@@ -833,9 +1161,10 @@ private class Room(
                 lobbyPlayer.id == viewerId -> CardVisibility.PRIVATE
                 else -> CardVisibility.HIDDEN
             }
+            val displayedStack = if (state?.phase == HandPhase.COMPLETE) lobbyPlayer.chips else handPlayer?.stack ?: lobbyPlayer.chips
             PublicPlayer(
                 lobbyPlayer.id, lobbyPlayer.nickname, lobbyPlayer.seat,
-                handPlayer?.stack ?: lobbyPlayer.chips, handPlayer?.streetBet ?: 0,
+                displayedStack, handPlayer?.streetBet ?: 0,
                 handPlayer?.folded ?: false, handPlayer?.allIn ?: false, lobbyPlayer.connected,
                 when {
                     handPlayer == null -> emptyList()
@@ -857,22 +1186,47 @@ private class Room(
                 BettingOptionsCalculator.pot100AmountTo(state, actingSeat),
             )
         } else null
+        val tournamentSnapshot = config.tournament?.let { tournament ->
+            tournamentState?.let { tournamentState ->
+                TournamentPolicy.snapshot(
+                    state = tournamentState,
+                    config = tournament,
+                    activeElapsedMillis = tournamentElapsedMillis(),
+                    clockAsOfEpochMillis = System.currentTimeMillis(),
+                    timerRunning = tournamentRunningSinceNanos != null && roomRunState == RoomRunState.ACTIVE,
+                    stacks = players.associate { it.id to it.chips },
+                    rebuyPending = refillRequests.values.filter { it.state == RefillRequestState.PENDING }
+                        .mapTo(mutableSetOf()) { it.playerId },
+                )
+            }
+        }
         return StateSnapshot(
             roomId, 1, state?.handNumber, revision,
             when { state == null -> "LOBBY"; state.phase == HandPhase.COMPLETE -> "COMPLETE"; else -> state.street.name },
             state?.dealerSeat, actingId, actionDeadline, state?.board?.map(ProtocolCardCodec::encode).orEmpty(),
             state?.let { listOf(it.pot) }.orEmpty(), publicPlayers,
             if (actingId == viewerId) PokerEngine.legalActions(state!!).toList() else emptyList(),
-            roomRunState, hostPlayerId, betting,
-            tableEventCursor, recentTableEvents.toList(),
-            nextHandAt, autoNextHand,
+            roomConfig = config,
+            refillRequests = refillRequests.values.toList(),
+            systemNotices = systemNotices.toList(),
+            tournament = tournamentSnapshot,
+            roomRunState = roomRunState,
+            hostPlayerId = hostPlayerId,
+            bettingOptions = betting,
+            tableEventCursor = tableEventCursor,
+            recentTableEvents = recentTableEvents.toList(),
+            nextHandAtEpochMillis = nextHandAt,
+            autoNextHand = autoNextHand,
         )
     }
 
     @Synchronized fun close() {
         if (closed) return
         checkpointBetweenHands()
-        closed = true; clearDeadline(); cancelNextHand(); broadcast(RoomClosed(RoomCloseReason.HOST_UNAVAILABLE))
+        closed = true
+        clearDeadline(); cancelNextHand()
+        tournamentFuture?.cancel(false); tournamentFuture = null
+        broadcast(RoomClosed(RoomCloseReason.HOST_UNAVAILABLE))
         sessions.keys.forEach { it.close() }; sessions.clear(); audit.append("server_stopped")
     }
 

@@ -18,6 +18,8 @@ rootProject.name = "LanHoldem"
 include(
     ":app",
     ":core:model",
+    ":core:auth",
+    ":core:tournament",
     ":core:rules",
     ":core:protocol",
     ":core:history",

@@ -1,8 +1,8 @@
 # Friends’ Hold’em / 好友德州
 
-A private, account-free Texas Hold’em app for Android. Play on the same Wi‑Fi through local discovery and a 6-digit code, or join an online room through a secure WSS invitation.
+A private Texas Hold’em app for Android with authority-local accounts. Play on the same Wi‑Fi through TLS-protected local discovery and a 6-digit code, or join an online room through a secure WSS invitation.
 
-一款无需注册的 Android 德州扑克应用。既可在同一 Wi‑Fi 下通过自动发现和 6 位邀请码加入局域网牌桌，也可通过安全的 WSS 邀请加入公网房间。
+一款使用“每台服务器独立账号”的 Android 德州扑克应用。既可在同一 Wi‑Fi 下通过 TLS 保护的自动发现和 6 位邀请码加入局域网牌桌，也可通过安全的 WSS 邀请加入公网房间。
 
 > Entertainment chips only. There are no purchases, cash-out, exchange, rake, or real-money features.
 >
@@ -10,13 +10,14 @@ A private, account-free Texas Hold’em app for Android. Play on the same Wi‑F
 
 ## Current status
 
-Current release: **v0.6.5**. The repository includes:
+Current development release: **v0.7.3**. The repository includes:
 
 - Kotlin + Jetpack Compose Android app for 2–9 players
 - Pure Kotlin No-Limit Texas Hold’em rules, hand evaluation, main/side pots, and deterministic AI test player
 - Host-authoritative LAN TCP and public WSS rooms with 6-digit invite codes
 - Android NSD/mDNS discovery plus manual IP:port fallback
 - Action countdowns, exact raises, pot shortcuts, sit-out/return, pause/save/recover, and automatic next hands
+- Optional up-to-nine-player virtual tournament preset with timed blind levels, host-approved rebuys, standings, and placement shares
 - Sequential action/deal/chip animations, table sounds, chat, and encrypted hand history/replay
 - English and Simplified Chinese resources
 

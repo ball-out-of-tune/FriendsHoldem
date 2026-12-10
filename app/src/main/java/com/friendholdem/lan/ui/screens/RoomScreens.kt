@@ -1,5 +1,8 @@
 package com.friendholdem.lan.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -38,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -56,10 +61,12 @@ import com.friendholdem.lan.ui.components.CyberStatusBadge
 import com.friendholdem.lan.ui.components.isExpandedWindow
 import com.friendholdem.lan.ui.theme.CyberDimensions
 import com.friendholdem.lan.ui.theme.CyberSpacing
+import com.friendholdem.protocol.RoomConfig
+import com.friendholdem.protocol.RoomGameMode
+import com.friendholdem.tournament.SmallTournamentPreset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class GameMode { Casual, Knockout }
 enum class HostingMode { LAN, PUBLIC }
 
 @Composable
@@ -70,16 +77,18 @@ private fun RoomPage(title: String, onBack: () -> Unit, content: @Composable Col
 }
 
 @Composable
-fun CreateRoomScreen(nickname: String, onBack: () -> Unit, onCreate: suspend (String, HostingMode) -> Boolean) {
+fun CreateRoomScreen(nickname: String, onBack: () -> Unit, onCreate: suspend (String, HostingMode, RoomConfig) -> Boolean) {
     var roomName by rememberSaveable { mutableStateOf("") }
     var hostingName by rememberSaveable { mutableStateOf(HostingMode.PUBLIC.name) }
-    var modeName by rememberSaveable { mutableStateOf(GameMode.Casual.name) }
+    var modeName by rememberSaveable { mutableStateOf(RoomGameMode.CASUAL.name) }
+    var tournamentPreset by rememberSaveable { mutableStateOf(false) }
     var stack by rememberSaveable { mutableStateOf("1000") }
-    var creating by rememberSaveable { mutableStateOf(false) }
+    var creating by remember { mutableStateOf(false) }
     var createFailed by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val mode = GameMode.valueOf(modeName)
-    val hosting = HostingMode.valueOf(hostingName)
+    val focusManager = LocalFocusManager.current
+    val mode = runCatching { RoomGameMode.valueOf(modeName) }.getOrDefault(RoomGameMode.CASUAL)
+    val hosting = runCatching { HostingMode.valueOf(hostingName) }.getOrDefault(HostingMode.PUBLIC)
     val expanded = isExpandedWindow()
     RoomPage(stringResource(R.string.create_room), onBack) {
         CyberCard(Modifier.fillMaxWidth()) {
@@ -106,22 +115,61 @@ fun CreateRoomScreen(nickname: String, onBack: () -> Unit, onCreate: suspend (St
             )
             Spacer(Modifier.height(CyberSpacing.lg))
             FieldLabel(stringResource(R.string.game_mode))
-            ModeOption(GameMode.Casual, mode, stringResource(R.string.casual_mode), stringResource(R.string.casual_desc)) { modeName = it.name }
-            ModeOption(GameMode.Knockout, mode, stringResource(R.string.knockout_mode), stringResource(R.string.knockout_desc)) { modeName = it.name }
+            ModeOption(RoomGameMode.CASUAL, mode, stringResource(R.string.casual_mode), stringResource(R.string.casual_desc)) {
+                modeName = it.name; tournamentPreset = false
+            }
+            ModeOption(RoomGameMode.KNOCKOUT, mode, stringResource(R.string.knockout_mode), stringResource(R.string.knockout_desc)) {
+                modeName = it.name; tournamentPreset = false
+            }
+            HostingOption(
+                selected = tournamentPreset,
+                title = stringResource(R.string.small_tournament_mode),
+                detail = stringResource(R.string.small_tournament_desc),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                focusManager.clearFocus(force = true)
+                tournamentPreset = true
+                modeName = RoomGameMode.KNOCKOUT.name
+            }
+            AnimatedVisibility(
+                visible = tournamentPreset,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                Column {
+                    Spacer(Modifier.height(CyberSpacing.sm))
+                    Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
+                        Text(
+                            stringResource(R.string.small_tournament_schedule),
+                            Modifier.padding(CyberSpacing.sm),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(CyberSpacing.md))
             OutlinedTextField(
-                stack,
-                { stack = it.filter(Char::isDigit).take(6) },
+                if (tournamentPreset) "10000" else stack,
+                { if (!tournamentPreset) stack = it.filter(Char::isDigit).take(6) },
                 Modifier.fillMaxWidth(),
                 label = { Text(stringResource(R.string.starting_chips)) },
                 suffix = { Text(stringResource(R.string.chips)) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
+                readOnly = tournamentPreset,
             )
             Spacer(Modifier.height(CyberSpacing.sm))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(CyberSpacing.sm)) {
-                InfoPill(stringResource(R.string.blinds_value), Modifier.weight(1f))
-                InfoPill(stringResource(R.string.players_value), Modifier.weight(1f))
+                InfoPill(
+                    if (tournamentPreset) stringResource(R.string.tournament_opening_blinds)
+                    else stringResource(R.string.blinds_value),
+                    Modifier.weight(1f),
+                )
+                InfoPill(
+                    if (tournamentPreset) stringResource(R.string.tournament_max_players)
+                    else stringResource(R.string.players_value),
+                    Modifier.weight(1f),
+                )
             }
             Spacer(Modifier.height(CyberSpacing.lg))
             CyberPrimaryButton(
@@ -129,11 +177,23 @@ fun CreateRoomScreen(nickname: String, onBack: () -> Unit, onCreate: suspend (St
                 {
                     if (!creating) scope.launch {
                         creating = true
-                        createFailed = !onCreate(roomName.ifBlank { nickname }, hosting)
-                        creating = false
+                        try {
+                            val initialStack = stack.toLongOrNull() ?: 1_000L
+                            val config = if (tournamentPreset) SmallTournamentPreset.roomConfig()
+                            else RoomConfig(gameMode = mode, initialStack = initialStack)
+                            createFailed = !onCreate(
+                                roomName.ifBlank { nickname },
+                                hosting,
+                                config,
+                            )
+                        } catch (_: Exception) {
+                            createFailed = true
+                        } finally {
+                            creating = false
+                        }
                     }
                 },
-                stack.toIntOrNull()?.let { it >= 100 } == true,
+                tournamentPreset || stack.toIntOrNull()?.let { it >= 100 } == true,
                 loading = creating,
             )
             if (createFailed) {
@@ -167,7 +227,7 @@ private fun HostingOption(selected: Boolean, title: String, detail: String, modi
 }
 
 @Composable
-private fun ModeOption(value: GameMode, selected: GameMode, title: String, detail: String, onSelect: (GameMode) -> Unit) {
+private fun ModeOption(value: RoomGameMode, selected: RoomGameMode, title: String, detail: String, onSelect: (RoomGameMode) -> Unit) {
     Row(
         Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { onSelect(value) }.padding(vertical = CyberSpacing.xs),
         verticalAlignment = Alignment.CenterVertically,
@@ -190,9 +250,9 @@ fun JoinRoomScreen(
     onJoin: suspend (String, String?, String?) -> Boolean,
 ) {
     var inviteCode by rememberSaveable { mutableStateOf("") }
-    var resolvingPublic by rememberSaveable { mutableStateOf(false) }
+    var resolvingPublic by remember { mutableStateOf(false) }
     var publicLookupFailed by rememberSaveable { mutableStateOf(false) }
-    var joining by rememberSaveable { mutableStateOf(false) }
+    var joining by remember { mutableStateOf(false) }
     var joinFailed by rememberSaveable { mutableStateOf(false) }
     var address by rememberSaveable(initialAddress) { mutableStateOf(initialAddress) }
     val context = LocalContext.current
@@ -250,7 +310,11 @@ fun JoinRoomScreen(
                 }
                 else -> matches.forEach { room ->
                     Card(
-                        Modifier.fillMaxWidth().padding(bottom = CyberSpacing.xs).clickable(enabled = !joining) { join("${room.host}:${room.port}", room.roomId, null) },
+                        Modifier.fillMaxWidth().padding(bottom = CyberSpacing.xs).clickable(
+                            enabled = !joining && room.authorityFingerprint != null,
+                        ) {
+                            join("${room.host}:${room.port}#${room.authorityFingerprint}", room.roomId, null)
+                        },
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                     ) {
                         Row(Modifier.fillMaxWidth().padding(CyberSpacing.sm), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -360,11 +424,26 @@ fun WaitingRoomScreen(
             }
             Spacer(Modifier.height(CyberSpacing.lg))
             val lobbyPlayers = roomState.players.ifEmpty { listOf(RoomRuntime.LobbyPlayer("local", nickname, roomState.isHost, seat = 0)) }
-            FieldLabel(stringResource(R.string.players_joined, lobbyPlayers.size, 9))
+            FieldLabel(stringResource(R.string.players_joined, lobbyPlayers.size, roomState.roomConfig.maxPlayers))
             lobbyPlayers.forEach { player ->
                 PlayerRow(player.nickname, if (player.isHost) stringResource(R.string.host_badge) else stringResource(R.string.ready), player.nickname.take(1).uppercase().ifBlank { "?" }, player.connected)
             }
-            repeat((9 - lobbyPlayers.size).coerceAtMost(3)) { EmptySeat() }
+            repeat((roomState.roomConfig.maxPlayers - lobbyPlayers.size).coerceIn(0, 3)) { EmptySeat() }
+            if (roomState.roomConfig.tournament != null) {
+                Spacer(Modifier.height(CyberSpacing.sm))
+                Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
+                    Text(
+                        stringResource(
+                            R.string.small_tournament_waiting_summary,
+                            lobbyPlayers.size,
+                            roomState.roomConfig.maxPlayers,
+                        ),
+                        Modifier.padding(CyberSpacing.sm),
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
             Spacer(Modifier.height(CyberSpacing.lg))
             CyberStatusBadge(stringResource(R.string.local_network_ready))
             if (roomState.isHost && lobbyPlayers.none { it.id.startsWith("bot-") }) {
